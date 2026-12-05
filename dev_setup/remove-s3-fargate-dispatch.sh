@@ -19,13 +19,15 @@ UPDATED_FILE="$(mktemp)"
 trap 'rm -f "$CURRENT_FILE" "$UPDATED_FILE"' EXIT
 
 aws s3api get-bucket-notification-configuration --region "$REGION" \
-  --bucket "$S3_BUCKET_NAME" > "$CURRENT_FILE"
+  --bucket "$S3_BUCKET_NAME" --output json > "$CURRENT_FILE"
 python3 - "$CURRENT_FILE" "$UPDATED_FILE" "$MODE" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as source:
-    configuration = json.load(source)
+    # AWS CLI emits no output for an empty notification configuration.
+    # The shell has already required a successful API response above.
+    configuration = json.loads(source.read().strip() or "{}")
 queues = configuration.get("QueueConfigurations", [])
 if not any(item.get("Id") == "mopa-raster-fargate-dispatch" for item in queues):
     sys.exit(0)
