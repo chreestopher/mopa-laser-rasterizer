@@ -3,7 +3,11 @@ import {observeLightBurn} from './lightburn-page-bridge.js';
 import {buildPaletteImport, defaultSwatchAssignments, paletteSwatchMapping, existingSwatchMapping, mergeSwatchAssignments} from './lightburn-palette-model.js';
 
 export function installPaletteImport({api, upload, reload, getPalette, getResources, processingRoles}) {
-  if (location.origin !== 'https://serverless-staging.mopa-laser-rasterizer.com') return;
+  if (![
+    'https://serverless-staging.mopa-laser-rasterizer.com',
+    'https://mopa-laser-rasterizer.com',
+    'https://www.mopa-laser-rasterizer.com',
+  ].includes(location.origin)) return;
   let button, dialog, snapshot, preview, selected = new Set(), saving = false;
   const processing = installProcessingImport({api, upload, reload, roles: processingRoles, send: command => bridge.send(command)});
   let extensionEnabled = false;

@@ -38,6 +38,9 @@ class ExtensionDownloadTests(unittest.TestCase):
                     self.assertEqual(manifest['externally_connectable']['matches'], [origin+'/*'])
                     self.assertTrue(all(match.startswith(origin+'/') for item in manifest['content_scripts'] for match in item['matches']))
                     self.assertEqual('Development' in manifest['name'], environment == 'staging')
+                    console = package.read(prefix+'console.js').decode()
+                    self.assertNotIn('checking from staging', console)
+                    self.assertIn('checking the Rasterizer website', console)
                     for filename in ['bridge-protocol.js', 'background.js']:
                         source = package.read(prefix+filename).decode()
                         self.assertIn(origin, source)

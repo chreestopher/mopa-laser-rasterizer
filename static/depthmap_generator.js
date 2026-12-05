@@ -1813,7 +1813,7 @@ async function loadSavedDepthPalettes() {
     }
     depthPaletteRequired.innerHTML = savedDepthPalettes.length
       ? "Color-guided depth is optional. Choose a saved Depth Palette to enable its swatches."
-      : "Color-guided depth is optional. No saved Depth Palettes are available in this staging account.";
+      : "Color-guided depth is optional. No saved Depth Palettes are available in your account.";
     return;
   }
   const auth = await (window.machineChrome?.authStatus || Promise.resolve({signed_in:false}));

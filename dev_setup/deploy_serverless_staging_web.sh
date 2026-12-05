@@ -321,8 +321,9 @@ aws s3 cp "$REPO_ROOT/static/depthmap_lightburn.js" "s3://$STATIC_BUCKET/web/dep
   --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/depthmap_bootstrap.js" "s3://$STATIC_BUCKET/web/depthmap_bootstrap.js" \
   --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
-# The integration module is inert outside its explicit staging origin and when
-# extension discovery fails. Publish dependencies before the History document.
+# The integration module allows only the explicit staging and production origins;
+# controls require discovery of an extension packaged for the current origin.
+# Publish dependencies before the History document.
 aws s3 cp "$REPO_ROOT/serverless_web/lightburn-integration.js" "s3://$STATIC_BUCKET/web/lightburn-integration.js" \
   --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/lightburn-integration.css" "s3://$STATIC_BUCKET/web/lightburn-integration.css" \

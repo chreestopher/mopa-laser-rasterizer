@@ -42,7 +42,7 @@ const bridgeStatus = document.querySelector('#bridge-status');
 function connectBridge() {
   try {
     const port = chrome.runtime.connect({name: 'lightburn-console'});
-    bridgeStatus.textContent = 'Website bridge ready. Keep this tab open while checking from staging.';
+    bridgeStatus.textContent = 'Website bridge ready. Keep this tab open while checking the Rasterizer website.';
     port.onMessage.addListener(async message => {
       let response;
       if (message.command === 'getConnectionSummary') {
