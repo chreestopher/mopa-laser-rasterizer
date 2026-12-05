@@ -18,6 +18,23 @@ bash dev_setup/deploy_github_actions_production_deployer.sh --apply
 
 The script discovers the physical IDs of the existing production resources and creates the narrowly scoped role. It prints the role ARN needed by GitHub.
 
+## Administrator prerequisites before promotion
+
+Merge prerequisite changes through `staging` first. From the reviewed staging revision, use the administrator SSO session to update the deployment role and separate backup stack before merging the application release into `main`:
+
+```bash
+aws sso login --profile mopa-admin
+bash dev_setup/deploy_github_actions_production_deployer.sh --apply
+bash dev_setup/remove-s3-fargate-dispatch.sh --check
+# If the check reports the legacy notification, remove only that notification:
+bash dev_setup/remove-s3-fargate-dispatch.sh --apply
+bash dev_setup/deploy_serverless_production_backups.sh --apply
+```
+
+The notification helper reads `S3_BUCKET_NAME` from the workstation configuration. Its default/check mode never writes, and apply mode preserves unrelated notifications and skips writes when the legacy entry is already absent. The production deployment performs this read-only check before its data/TTL steps; GitHub receives `s3:GetBucketNotification` on the production artifact bucket, but no notification write permission.
+
+The role update also reconciles ECS task-definition cleanup permissions. The backup update deploys both the handler and its bucket permissions for durable Color Discovery assets alongside existing durable assets, retaining the versioned backup bucket and 35-day DynamoDB point-in-time recovery. These administrator steps do not publish the production application or send release email.
+
 ## GitHub environment
 
 Create a protected GitHub environment named `serverless-production` and restrict deployment branches to `main`. Configure these environment variables:

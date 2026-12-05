@@ -230,6 +230,10 @@ Resources:
                   - s3:GetBucketCors
                   - s3:PutBucketCors
                 Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}
+              - Sid: VerifyLegacyProductionDispatchRemoved
+                Effect: Allow
+                Action: s3:GetBucketNotification
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}
               - Sid: ReadProductionLambdaDeploymentPackages
                 Effect: Allow
                 Action: s3:GetObject

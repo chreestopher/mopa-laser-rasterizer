@@ -126,6 +126,16 @@ def test_production_role_bootstrap_discovers_existing_resource_ids():
     assert "CAPABILITY_NAMED_IAM" in bootstrap
 
 
+def test_notification_retirement_is_read_only_in_routine_production_deployment():
+    worker = read("dev_setup/deploy_serverless_production.sh")
+    template = read("ecs/github-actions-production-deployer.yaml")
+    check = 'remove-s3-fargate-dispatch.sh" --check'
+    assert check in worker
+    assert worker.index(check) < worker.index('make_color_discovery_grids_durable.py')
+    assert "s3:GetBucketNotification" in template
+    assert "s3:PutBucketNotification" not in template
+
+
 def test_production_foundation_isolates_queue_and_static_bucket_only():
     foundation = read("ecs/serverless-production-foundation.yaml")
 
