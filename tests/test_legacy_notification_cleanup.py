@@ -17,7 +17,7 @@ class NotificationCleanupTests(unittest.TestCase):
             root = Path(directory)
             for name in ("remove-s3-fargate-dispatch.sh", "load-aws-env.sh"):
                 (root / name).write_text((ROOT / "dev_setup" / name).read_text())
-            (root / "input.json").write_text(json.dumps(configuration))
+            (root / "input.json").write_text(json.dumps(configuration) if configuration is not None else "")
             aws = root / "aws"
             aws.write_text('''#!/usr/bin/env python3
 import json, os, pathlib, sys
@@ -80,6 +80,13 @@ else:
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(len(calls), 1)
         self.assertIsNone(written)
+
+    def test_successful_empty_cli_response_means_no_notifications(self):
+        for mode in ("--check", "--apply"):
+            result, calls, written = self.run_helper(None, mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(calls), 1)
+            self.assertIsNone(written)
 
 
 if __name__ == "__main__":
