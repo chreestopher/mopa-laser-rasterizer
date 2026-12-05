@@ -31,6 +31,9 @@ case "$S3_BUCKET_NAME $DYNAMODB_TABLE_NAME" in
     ;;
 esac
 
+# Notification retirement is an administrator prerequisite, never a CI write.
+bash "$SCRIPT_DIR/remove-s3-fargate-dispatch.sh" --check
+
 # Convert legacy signed-in discovery-grid records before the durable-asset
 # guard runs. This is idempotent and never changes guest or job records.
 python3 "$SCRIPT_DIR/make_color_discovery_grids_durable.py" \
@@ -68,5 +71,4 @@ export SERVERLESS_KRASNOW_PROGRESS="${SERVERLESS_PRODUCTION_KRASNOW_PROGRESS:-tr
 export SERVERLESS_SOURCE_BLACK_COMPONENTS="${SERVERLESS_PRODUCTION_SOURCE_BLACK_COMPONENTS:-true}"
 export SERVERLESS_SPOT_WORKER_ATTEMPTS="${SERVERLESS_PRODUCTION_SPOT_WORKER_ATTEMPTS:-2}"
 
-bash "$SCRIPT_DIR/remove-s3-fargate-dispatch.sh"
 exec bash "$SCRIPT_DIR/deploy_serverless_staging.sh"
