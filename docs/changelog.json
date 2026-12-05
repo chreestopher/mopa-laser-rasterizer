@@ -4,7 +4,7 @@
     {
       "id": "v1-1-0",
       "version": "v1.1.0",
-      "date": "2026-10-02",
+      "date": "2026-12-05",
       "title": "Build Bigger, Shape Deeper, and Control More of the Engraving",
       "summary": "A major workflow release adding panel-sized production, richer LightBurn exports and browser integration, operation-based Processing Palettes, and new tools for layered and geometric artwork.",
       "groups": [

@@ -133,11 +133,18 @@ def test_render_has_plain_and_html_unsubscribe_and_escapes(approved_announcement
     assert "font-size:34px" in rendered.html
     assert approved_announcement["closing"] in rendered.text
     assert approved_announcement["closing"] in rendered.html
-    assert release_email.SUBREDDIT_INVITATION in rendered.text
-    assert release_email.SUBREDDIT_URL in rendered.text
-    assert f'href="{release_email.SUBREDDIT_URL}"' in rendered.html
-    assert "font-size:11px" in rendered.html
-    assert f'>{release_email.SUBREDDIT_INVITATION}</a>' in rendered.html
+    assert rendered.text.count(release_email.SUBREDDIT_URL) == 1
+    assert rendered.html.count(f'href="{release_email.SUBREDDIT_URL}"') == 1
+    assert f'>{release_email.SUBREDDIT_LABEL}</a>' in rendered.html
+    assert "Join our subreddit" not in rendered.text
+    assert "Join our subreddit" not in rendered.html
+
+
+def test_multiline_contact_keeps_line_breaks_and_escapes_html(approved_announcement):
+    approved_announcement["postal_address"] = "Example <contact>\nadmin@example.com\n/r/example"
+    rendered = release_email.render_announcement(approved_announcement)
+    assert "Example &lt;contact&gt;<br>admin@example.com<br>/r/example" in rendered.html
+    assert approved_announcement["postal_address"] in rendered.text
 
 
 def test_formatting_test_is_single_recipient_and_not_list_managed(approved_announcement):

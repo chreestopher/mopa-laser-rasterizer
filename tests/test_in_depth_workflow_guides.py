@@ -121,7 +121,9 @@ def test_fauxlographic_lab_uses_new_public_url_and_keeps_classic_redirect():
     assert 'web/fauxlographic.html' in deploy
     assert 'web/holographic.html' in deploy
     assert 'url=/fauxlographic.html' in redirect_page
-    assert 'location.replace(\'/fauxlographic.html\'' in redirect_page
+    assert '<script src="/holographic-redirect-v1.js"></script>' in redirect_page
+    redirect_script = (ROOT / "serverless_web" / "holographic-redirect-v1.js").read_text(encoding="utf-8")
+    assert "location.replace('/fauxlographic.html' + location.search + location.hash)" in redirect_script
     assert '<link rel="canonical" href="/fauxlographic.html">' in lab_page
     assert '@routes.route("/fauxlographic-etching")' in routes
     assert '@routes.route("/holographic-etching")' in routes

@@ -27,9 +27,9 @@ DEFAULT_ANNOUNCEMENT = ROOT / "docs" / "releases" / "current-announcement.json"
 UNSUBSCRIBE_URL = "{{amazonSESUnsubscribeUrl}}"
 SEND_ENABLE_VALUE = "I_UNDERSTAND_THIS_SENDS_LIVE_EMAIL"
 TEST_SEND_ENABLE_VALUE = "I_UNDERSTAND_THIS_SENDS_ONE_TEST_EMAIL"
-RENDER_VERSION = "release-email-v3"
+RENDER_VERSION = "release-email-v5"
 SUBREDDIT_URL = "https://www.reddit.com/r/MOPA_LASER_RASTERIZER/"
-SUBREDDIT_INVITATION = "Join our subreddit for project sharing, support, and discussion."
+SUBREDDIT_LABEL = "/r/MOPA_LASER_RASTERIZER"
 MAX_SES_RETRIES = 5
 EMAIL_PATTERN = re.compile(r"^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$")
 RETRYABLE_CODES = {
@@ -98,6 +98,11 @@ def campaign_id_for(announcement: dict[str, Any]) -> str:
 def render_announcement(announcement: dict[str, Any]) -> RenderedAnnouncement:
     campaign_id = campaign_id_for(announcement)
     bullets_text = "\n".join(f"- {item}" for item in announcement["highlights"])
+    contact_lines = announcement["postal_address"].splitlines()
+    contact_text = "\n".join(
+        f"{line}: {SUBREDDIT_URL}" if line.strip().casefold() == SUBREDDIT_LABEL.casefold() else line
+        for line in contact_lines
+    )
     text_body = (
         f"MOPA-LASER-RASTERIZER\n\n"
         f"{announcement['heading']}\n\n{announcement['intro']}\n\n"
@@ -106,10 +111,14 @@ def render_announcement(announcement: dict[str, Any]) -> RenderedAnnouncement:
         f"{announcement['cta_label']}: {announcement['cta_url']}\n\n"
         f"You are receiving this because you opted in to MOPA Laser Rasterizer release updates.\n"
         f"Unsubscribe or update preferences: {UNSUBSCRIBE_URL}\n\n"
-        f"{announcement['postal_address']}\n{announcement['product_url']}\n\n"
-        f"{SUBREDDIT_INVITATION}\n{SUBREDDIT_URL}"
+        f"{contact_text}\n{announcement['product_url']}"
     )
     bullet_html = "".join(f"<li>{html.escape(item)}</li>" for item in announcement["highlights"])
+    contact_html = "<br>".join(
+        f'<a href="{SUBREDDIT_URL}" style="color:#9bed7f">{html.escape(line)}</a>'
+        if line.strip().casefold() == SUBREDDIT_LABEL.casefold() else html.escape(line)
+        for line in contact_lines
+    )
     html_body = f"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>{html.escape(announcement['subject'])}</title>
@@ -126,9 +135,8 @@ def render_announcement(announcement: dict[str, Any]) -> RenderedAnnouncement:
 <hr style="border:0;border-top:1px solid #465142">
 <p style="color:#b8bdaF;font-size:12px;line-height:1.5">You are receiving this because you opted in to MOPA Laser Rasterizer release updates.<br>
 <a href="{UNSUBSCRIBE_URL}" style="color:#9bed7f">Unsubscribe or update preferences</a><br>
-{html.escape(announcement['postal_address'])}<br>
+{contact_html}<br>
 <a href="{html.escape(announcement['product_url'], quote=True)}" style="color:#9bed7f">{html.escape(announcement['product_url'])}</a></p>
-<p style="margin:18px 0 0;color:#9da795;font-size:11px;line-height:1.5;text-align:center"><a href="{SUBREDDIT_URL}" style="color:#d9d2af;text-decoration:underline">{SUBREDDIT_INVITATION}</a></p>
 </main></body></html>"""
     if text_body.count(UNSUBSCRIBE_URL) != 1 or html_body.count(UNSUBSCRIBE_URL) != 1:
         raise ReleaseEmailError("rendered content must contain one unsubscribe placeholder per format")
