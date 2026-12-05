@@ -445,6 +445,11 @@ body.light-machine.release-story-page footer{color:#3f433d}
 <li><a href="https://www.mopa-laser-rasterizer.com/docs/material-libraries">Material Libraries</a></li>
 <li><a href="https://www.mopa-laser-rasterizer.com/docs/hatch-palettes">Hatch Palettes</a></li>
 <li><a href="https://www.mopa-laser-rasterizer.com/docs/krasnow-grating-geometry">Krasnow Grating</a></li>
+<li><a href="https://mopa-laser-rasterizer.com/docs/color-discovery">Color Discovery</a></li>
+<li><a href="https://mopa-laser-rasterizer.com/docs/fauxlogram-tutorial">Fauxlogram walkthrough</a></li>
+<li><a href="https://mopa-laser-rasterizer.com/docs/depthmap-workflow">Depthmap workflow</a></li>
+<li><a href="https://mopa-laser-rasterizer.com/docs/material-vault">Swatch Palette Vault</a></li>
+<li><a href="https://mopa-laser-rasterizer.com/docs/community-set">Community Set</a></li>
 </ul>
 <hr>
 <h2 id="a-warning-before-you-turn-every-knob-to-maximum">A warning before you turn every knob to maximum</h2>
@@ -552,6 +557,33 @@ body.light-machine.release-story-page footer{color:#3f433d}
 <p>That tells us something.</p>
 <p>And now that Community Set and the calibration/palette tools exist, useful results can eventually become more than forum anecdotes. They can become starting points for other people's experiments.</p>
 <hr>
+<h2 id="more-experiments-less-starting-over">More experiments, less starting over</h2>
+<p>Color Discovery now exports native LightBurn Material Test presets with up to <strong>800 cells</strong>, instead of trying to squeeze every experiment into the 30 color layers of an ordinary project grid.</p>
+<p>Saved grids also remember their refinement ancestry. You can return to an earlier experiment and branch from there, rather than losing the route that got you to an interesting result.</p>
+<p>And Job History can rerun a retained completed or failed job using its original input snapshot, or using the current version of your saved palette. The rerun becomes a separate job, so you can compare what changed.</p>
+<p>That matters when the interesting result is three experiments back.</p>
+<hr>
+<h2 id="bigger-artwork-smaller-pieces">Bigger artwork, smaller pieces</h2>
+<p>Sometimes the next obstacle is simply the size of the blank.</p>
+<p><strong>Panel Tiling</strong> splits a large design across repeatable blanks and gives you centered tile files, an assembly map, and a manifest to put the result back together.</p>
+<p><strong>Heat Reduction</strong> splits artwork into 2–10 numbered cooling projects. Filled shapes stay intact, Krasnow strokes are interleaved, and the projects share a non-engraving T1 alignment perimeter in LightBurn. It also works on individual panels when you use Panel Tiling.</p>
+<p>It gives you a way to spread the work out. You still decide how to run the projects and how much cooling your material needs.</p>
+<hr>
+<h2 id="depth-can-become-actual-layers-too">Depth can become actual layers, too</h2>
+<p>The depthmap does not have to end as a preview or a diffraction pattern.</p>
+<p>It can become an editable LightBurn <strong>Grayscale</strong> or <strong>Galvo 3D Sliced</strong> project. <strong>Processing Palettes</strong> keep settings organized by what you intend to do: Cut, Score, Photo, Fill, Shovel, Cleaning, or 3D-Slice.</p>
+<p><strong>Layered Relief</strong> turns depth into aligned physical layers, with adjustable depth groups, individual-layer and full-stack previews, registration features, score guides, and optional surface engraving.</p>
+<p>Then there is <strong>Layered Mandala Lab</strong>, for coordinated radial artwork across multiple sheets, with custom motifs, openwork, and structural supports.</p>
+<p>And <strong>SpiralGraph Lab</strong>, for drawings built from virtual tracks, gears, and pencil reaches. It makes open lines or filled ribbons, accepts custom SVG or raster-image tracks, and lets individual drawings use different palette settings.</p>
+<p>At this point, calling the whole thing a rasterizer is becoming a bit of a technicality.</p>
+<hr>
+<h2 id="less-shuffling-files-between-rasterizer-and-lightburn">Less shuffling files between Rasterizer and LightBurn</h2>
+<p>The new <strong>Chrome/Edge browser extension beta</strong> connects Rasterizer to LightBurn on the same computer. It requires <strong>LightBurn 2.23 or later</strong>.</p>
+<p>You can import selected Material Library settings into a new Color palette, add swatches to an existing palette, or assign settings to Processing palette roles. Preview the assignments before saving. Imports are snapshots, not live synchronization.</p>
+<p>Job History can load native <code>.lbrn2</code> projects up to <strong>250 MiB</strong> into LightBurn after you review the current project and explicitly confirm replacement. <strong>The extension does not start the laser.</strong> If completion is unknown, inspect LightBurn before retrying.</p>
+<p>Installation currently uses Developer mode and Load unpacked, with manual updates. In LightBurn, open <strong>Edit &gt; Settings &gt; Extensions</strong> and enable <strong>Allow API Access from Network</strong> before pairing. Each website provides its own extension download; the controls appear when the integration is enabled.</p>
+<p>The <a href="https://mopa-laser-rasterizer.com/lightburn-extension.html">download and installation guide</a> covers setup, pairing, and recovery.</p>
+<hr>
 <h2 id="for-my-fellow-it-nerds-how-i-tried-to-make-this-scale-for-pennies">For my fellow IT nerds: how I tried to make this scale for pennies</h2>
 <p>There is another rabbit hole behind Rasterizer that has absolutely nothing to do with lasers.</p>
 <p>Rasterizer originally ran on <strong>Kubernetes inside WSL on the Intel NUC sitting in my house</strong>, which I use considerably more like a headless server than an actual PC.</p>
@@ -638,7 +670,10 @@ body.light-machine.release-story-page footer{color:#3f433d}
 <p>I suppose I will accept my new responsibility as caretaker of the magic laser.</p>
 <p>Either way:</p>
 <p><strong>I need your lasers.</strong></p>
-<p><strong>&mdash; The Wizzard of Awes</strong></p></main>
+<p><strong>&mdash; The Wizzard of Awes</strong></p>
+<p><a href="https://mopa-laser-rasterizer.com/">MOPA-LASER-RASTERIZER.com</a><br>
+<a href="mailto:admin@mopa-laser-rasterizer.com">admin@mopa-laser-rasterizer.com</a><br>
+<a href="https://www.reddit.com/r/MOPA_LASER_RASTERIZER/">/r/MOPA_LASER_RASTERIZER</a></p></main>
 </div>
 
 <section class="closing">
@@ -656,6 +691,8 @@ body.light-machine.release-story-page footer{color:#3f433d}
       <a href="/depthmap.html">Depthmap Lab</a>
       <a href="/community-set">Community Set</a>
       <a href="/docs">Read the documentation</a>
+      <a href="/lightburn-extension.html">Install the LightBurn extension beta</a>
+      <a href="/changelog">Read the complete changelog</a>
     </div>
   </div>
 </section>

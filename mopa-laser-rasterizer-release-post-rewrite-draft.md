@@ -63,7 +63,7 @@ I didn't start building Rasterizer because his approach wasn't working.
 
 One of my early experiments using Ben's work was Mario:
 
-![Early MOPA color engraving](./IMG_3477.jpeg)
+![Early MOPA color engraving](./serverless_web/release-story-media/IMG_3477.jpeg)
 
 The result was exciting.
 
@@ -107,11 +107,11 @@ Your laser settings remain **your** laser settings.
 
 That let me do things like this:
 
-![Old Man Yells at Cloud engraving](./IMG_4008.jpeg)
+![Old Man Yells at Cloud engraving](./serverless_web/release-story-media/IMG_4008.jpeg)
 
 And, after changing how connected regions were handled:
 
-![Simpsons engraving](./IMG_4983.jpeg)
+![Simpsons engraving](./serverless_web/release-story-media/IMG_4983.jpeg)
 
 At that stage I thought I was building a raster-to-vector/color tool.
 
@@ -222,7 +222,7 @@ This is much closer to how I actually want to experiment with a MOPA.
 
 ---
 
-# The Holographic Etching Lab does the same thing to diffraction
+# Fauxlographic Lab does the same thing to diffraction
 
 The Holographic Etching Lab grew from the same idea, except that it measures angle-dependent diffraction rather than ordinary MOPA color.
 
@@ -246,7 +246,7 @@ Save them.
 
 ![Physical holographic calibration grid showing different iridescent responses under direct light](./serverless_web/release-story-media/physical-holographic-calibration-grid.jpg)
 
-![Fauxlographic finished-grid photograph aligned for cell analysis](./serverless_web/release-story-media/ui-holographic-calibration-setup.png?v=20260913)
+![Fauxlographic finished-grid photograph aligned for cell analysis](./serverless_web/release-story-media/ui-holographic-calibration-setup.png)
 
 The resulting **Holographic Palette** stores the observed swatches together with the LightBurn layer settings used to produce them.
 
@@ -268,9 +268,9 @@ That closes the loop.
 
 # And that brings us back to the oil slick
 
-Long before the Holographic Lab existed, I found this while doing ordinary MOPA experiments:
+Long before the Fauxlographic Lab existed, I found this while doing ordinary MOPA experiments:
 
-![Oil-slick test grid](./IMG_4677.jpeg)
+![Oil-slick test grid](./serverless_web/release-story-media/IMG_4677.jpeg)
 
 One setting produced an unusually strong iridescent/oil-slick response.
 
@@ -312,11 +312,11 @@ At this stage I'd rather expose useful experimental variables than pretend I alr
 
 This is a conventional MOPA color engraving of *Heads* by Ott:
 
-![Conventional Heads color engraving](./IMG_4580.jpeg)
+![Conventional Heads color engraving](./serverless_web/release-story-media/IMG_4580.jpeg)
 
 Then I began applying the diffraction ideas that eventually became **Krasnow Grating**.
 
-![Representative frame from early diffraction Heads engraving](./_forum_video_frames/IMG_4910.jpg)
+[Watch the early diffraction Heads engraving](./serverless_web/release-story-media/IMG_4910.mp4)
 
 **Video:** `IMG_4910.mp4`
 
@@ -346,15 +346,15 @@ The interesting behavior happens when neighboring image regions remain **optical
 
 Up close, you can see the larger patch structure and different line orientations:
 
-![Diffraction patch closeup 1](./20260903_205219102.jpeg)
+![Diffraction patch closeup 1](./serverless_web/release-story-media/20260903_205219102.jpeg)
 
-![Diffraction patch closeup 2](./20260903_205339703.jpeg)
+![Diffraction patch closeup 2](./serverless_web/release-story-media/20260903_205339703.jpeg)
 
-![Diffraction patch closeup 3](./20260903_205425409.jpeg)
+![Diffraction patch closeup 3](./serverless_web/release-story-media/20260903_205425409.jpeg)
 
-![Diffraction patch closeup 4](./20260903_205455742.jpeg)
+![Diffraction patch closeup 4](./serverless_web/release-story-media/20260903_205455742.jpeg)
 
-![Diffraction patch closeup 5](./20260903_205459605.jpeg)
+![Diffraction patch closeup 5](./serverless_web/release-story-media/20260903_205459605.jpeg)
 
 These photographs do **not** resolve individual ~1 µm pulse structure.
 
@@ -370,19 +370,19 @@ That was my next question.
 
 So I started throwing other images at it.
 
-![Representative frame from repeatability test 1](./IMG_5686.mp4.jpg)
+![Representative frame from repeatability test 1](./serverless_web/release-story-media/IMG_5686-poster.jpg)
 
 **Video:** `IMG_5686.mp4`
 
-![Representative frame from repeatability test 2](./IMG_5689.mp4.jpg)
+![Representative frame from repeatability test 2](./serverless_web/release-story-media/IMG_5689-poster.jpg)
 
 **Video:** `IMG_5689.mp4`
 
-![Representative frame from repeatability test 3](./IMG_5693.mp4.jpg)
+![Representative frame from repeatability test 3](./serverless_web/release-story-media/IMG_5693-poster.jpg)
 
 **Video:** `IMG_5693.mp4`
 
-![Representative frame from repeatability test 4](./IMG_5691.mp4.jpg)
+![Representative frame from repeatability test 4](./serverless_web/release-story-media/IMG_5691-poster.jpg)
 
 **Video:** `IMG_5691.mp4`
 
@@ -392,7 +392,7 @@ Same basic behavior.
 
 Then I started deliberately playing with the patch geometry:
 
-![Representative frame from triangular diffraction experiment](./Triangles-spiritual.mp4.jpg)
+![Representative frame from triangular diffraction experiment](./serverless_web/release-story-media/Triangles-spiritual-poster.jpg)
 
 **Video:** `Triangles-spiritual.mp4`
 
@@ -502,7 +502,7 @@ An ordinary image can become:
 
 The tool can show the depth map, the resulting parallax angle map and the regions that will remain unengraved, then export either the parallax angle map as a PNG or the corresponding diffraction-grating geometry as an SVG.
 
-![Depthmap Lab parallax controls and angle-map preview](./serverless_web/release-story-media/ui-parallax-angle-map.png?v=20260913)
+![Depthmap Lab parallax controls and angle-map preview](./serverless_web/release-story-media/ui-parallax-angle-map.png)
 
 <!-- Future image: physical parallax/diffraction engraving -->
 
@@ -610,7 +610,11 @@ Full documentation:
 - [Hatch Palettes](https://www.mopa-laser-rasterizer.com/docs/hatch-palettes)
 - [Krasnow Grating](https://www.mopa-laser-rasterizer.com/docs/krasnow-grating-geometry)
 
-**[UPDATE NEEDED BEFORE PUBLICATION: add direct links to the new Color Lab, Holographic Lab, Depthmap Lab, Vault and Community Set documentation once production URLs are final.]**
+- [Color Discovery](https://mopa-laser-rasterizer.com/docs/color-discovery)
+- [Fauxlogram walkthrough](https://mopa-laser-rasterizer.com/docs/fauxlogram-tutorial)
+- [Depthmap workflow](https://mopa-laser-rasterizer.com/docs/depthmap-workflow)
+- [Swatch Palette Vault](https://mopa-laser-rasterizer.com/docs/material-vault)
+- [Community Set](https://mopa-laser-rasterizer.com/docs/community-set)
 
 ---
 
@@ -725,7 +729,7 @@ Find the strongest iridescent/oil-slick/rainbow setting you can produce on **you
 
 Find it independently.
 
-Color Lab, Holographic Lab and ordinary test grids can all help explore the machine, but the important thing is to start from something you have actually observed.
+Color Lab, Fauxlographic Lab and ordinary test grids can all help explore the machine, but the important thing is to start from something you have actually observed.
 
 Then calculate the pulse pitch:
 
@@ -783,6 +787,60 @@ If yours turns into rainbow soup:
 That tells us something.
 
 And now that Community Set and the calibration/palette tools exist, useful results can eventually become more than forum anecdotes. They can become starting points for other people's experiments.
+
+---
+
+# More experiments, less starting over
+
+Color Discovery now exports native LightBurn Material Test presets with up to **800 cells**, instead of trying to squeeze every experiment into the 30 color layers of an ordinary project grid.
+
+Saved grids also remember their refinement ancestry. You can return to an earlier experiment and branch from there, rather than losing the route that got you to an interesting result.
+
+And Job History can rerun a retained completed or failed job using its original input snapshot, or using the current version of your saved palette. The rerun becomes a separate job, so you can compare what changed.
+
+That matters when the interesting result is three experiments back.
+
+---
+
+# Bigger artwork, smaller pieces
+
+Sometimes the next obstacle is simply the size of the blank.
+
+**Panel Tiling** splits a large design across repeatable blanks and gives you centered tile files, an assembly map, and a manifest to put the result back together.
+
+**Heat Reduction** splits artwork into 2–10 numbered cooling projects. Filled shapes stay intact, Krasnow strokes are interleaved, and the projects share a non-engraving T1 alignment perimeter in LightBurn. It also works on individual panels when you use Panel Tiling.
+
+It gives you a way to spread the work out. You still decide how to run the projects and how much cooling your material needs.
+
+---
+
+# Depth can become actual layers, too
+
+The depthmap does not have to end as a preview or a diffraction pattern.
+
+It can become an editable LightBurn **Grayscale** or **Galvo 3D Sliced** project. **Processing Palettes** keep settings organized by what you intend to do: Cut, Score, Photo, Fill, Shovel, Cleaning, or 3D-Slice.
+
+**Layered Relief** turns depth into aligned physical layers, with adjustable depth groups, individual-layer and full-stack previews, registration features, score guides, and optional surface engraving.
+
+Then there is **Layered Mandala Lab**, for coordinated radial artwork across multiple sheets, with custom motifs, openwork, and structural supports.
+
+And **SpiralGraph Lab**, for drawings built from virtual tracks, gears, and pencil reaches. It makes open lines or filled ribbons, accepts custom SVG or raster-image tracks, and lets individual drawings use different palette settings.
+
+At this point, calling the whole thing a rasterizer is becoming a bit of a technicality.
+
+---
+
+# Less shuffling files between Rasterizer and LightBurn
+
+The new **Chrome/Edge browser extension beta** connects Rasterizer to LightBurn on the same computer. It requires **LightBurn 2.23 or later**.
+
+You can import selected Material Library settings into a new Color palette, add swatches to an existing palette, or assign settings to Processing palette roles. Preview the assignments before saving. Imports are snapshots, not live synchronization.
+
+Job History can load native `.lbrn2` projects up to **250 MiB** into LightBurn after you review the current project and explicitly confirm replacement. **The extension does not start the laser.** If completion is unknown, inspect LightBurn before retrying.
+
+Installation currently uses Developer mode and Load unpacked, with manual updates. In LightBurn, open **Edit > Settings > Extensions** and enable **Allow API Access from Network** before pairing. Each website provides its own extension download; the controls appear when the integration is enabled.
+
+The [download and installation guide](https://mopa-laser-rasterizer.com/lightburn-extension.html) covers setup, pairing, and recovery.
 
 ---
 
@@ -860,7 +918,7 @@ Well.
 
 That would be a much more entertaining scaling problem to have.
 
-![MOPA Laser Rasterizer serverless architecture showing the browser, API, job orchestration, Fargate workers, storage and generated output flow](serverless_web/release-story-media/mopa-laser-rasterizer-architecture.svg)
+![MOPA Laser Rasterizer serverless architecture showing the browser, API, job orchestration, Fargate workers, storage and generated output flow](./serverless_web/release-story-media/mopa-laser-rasterizer-architecture.svg)
 
 *Rasterizer's scale-to-zero AWS architecture, from browser upload through disposable Fargate processing and secure artifact delivery.*
 
@@ -950,7 +1008,7 @@ If the magic number moves all over the place, that is extremely interesting too.
 
 If Color Lab starts revealing patterns across different MOPA sources, I want to see them.
 
-If the Holographic Lab finds completely different optical operating regions on different lenses, that's useful data.
+If the Fauxlographic Lab finds completely different optical operating regions on different lenses, that's useful data.
 
 And if absolutely nobody can reproduce what my laser is doing...
 
@@ -962,17 +1020,6 @@ Either way:
 
 **— The Wizzard of Awes**
 
-
-## Latest update: LightBurn browser integration beta
-
-**Requires LightBurn 2.23 or later**, running on the same computer as the browser.
-
-Tested on staging in Chrome and Edge; production availability follows promotion.
-
-The new browser extension connects Rasterizer to LightBurn on the same computer. Import selected Material Library settings into a new Color palette, add swatches to an existing palette, or assign settings to Processing palette roles. Preview swatch assignments before saving. Imports are snapshots, not live synchronization.
-
-Job History can load native `.lbrn2` projects up to 250 MiB into LightBurn after reviewing the current project and confirming replacement. The extension does not start the laser. If completion is unknown, inspect LightBurn before retrying.
-
-The integration uses the website's machine facade and appears only when the extension is enabled. Each deployment provides a download scoped to its own website. Install through Developer mode and Load unpacked; updates are manual. In LightBurn, open Edit > Settings > Extensions and check Allow API Access from Network before pairing.
-
-See the [download and installation guide](./serverless_web/lightburn-extension.html) for the full setup and recovery steps.
+[MOPA-LASER-RASTERIZER.com](https://mopa-laser-rasterizer.com/)<br>
+[admin@mopa-laser-rasterizer.com](mailto:admin@mopa-laser-rasterizer.com)<br>
+[/r/MOPA_LASER_RASTERIZER](https://www.reddit.com/r/MOPA_LASER_RASTERIZER/)
