@@ -31,7 +31,11 @@ export async function uploadNativeFile(url, name, send, progress = () => {}, fet
   } finally {clearTimeout(timer); controller.abort(); if (reader) void reader.cancel().catch(() => {});}
 }
 export function installLightBurn() {
-  if (location.origin !== 'https://serverless-staging.mopa-laser-rasterizer.com') return;
+  if (![
+    'https://serverless-staging.mopa-laser-rasterizer.com',
+    'https://mopa-laser-rasterizer.com',
+    'https://www.mopa-laser-rasterizer.com',
+  ].includes(location.origin)) return;
   let extensionId = '', checking = false, dialog, status, confirm, consent, review, discard, stage, fileLabel, projectLabel;
   let current = {}, busy = false, timer, trigger, selectedAnchor, largeFiles = false;
   const buttons = new Set();

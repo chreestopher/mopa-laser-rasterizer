@@ -68,4 +68,4 @@ await import("/depthmap_generator.js?v=21");
   }
 }
 
-start().catch(error => fail(`Depthmap staging initialization failed: ${error.message}`));
+start().catch(error => fail(`Depthmap initialization failed: ${error.message}`));
