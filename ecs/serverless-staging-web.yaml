@@ -19,6 +19,22 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ""
+  ReleaseEmailSource:
+    Type: String
+    Default: ""
+  ReleaseEmailContactList:
+    Type: String
+    Default: ""
+  ReleaseEmailTopic:
+    Type: String
+    Default: ""
+  ReleaseEmailConfigurationSet:
+    Type: String
+    Default: ""
+  ReleaseAnnouncementLiveEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
   AccessGateAuthorization:
     Type: String
     NoEcho: true
@@ -95,7 +111,7 @@ Resources:
                   StringLike:
                     s3:prefix: [jobs/*, users/*/jobs/*]
               - Effect: Allow
-                Action: [dynamodb:BatchWriteItem, dynamodb:DeleteItem, dynamodb:GetItem, dynamodb:PutItem, dynamodb:Query, dynamodb:UpdateItem]
+                Action: [dynamodb:BatchWriteItem, dynamodb:DeleteItem, dynamodb:GetItem, dynamodb:PutItem, dynamodb:Query, dynamodb:Scan, dynamodb:UpdateItem]
                 Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${RuntimeTableName}
               - Effect: Allow
                 Action: sqs:SendMessage
@@ -109,6 +125,15 @@ Resources:
               - Effect: Allow
                 Action: cognito-idp:ListUsers
                 Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/${CognitoUserPoolId}
+              - Effect: Allow
+                Action: cloudwatch:GetMetricStatistics
+                Resource: "*"
+              - Effect: Allow
+                Action: [ses:ListContacts, ses:SendEmail]
+                Resource: "*"
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ApiFunctionName}
 
   ApiFunction:
     Type: AWS::Lambda::Function
@@ -117,7 +142,7 @@ Resources:
       Runtime: python3.13
       Handler: handler.handler
       Role: !GetAtt ApiRole.Arn
-      Timeout: 30
+      Timeout: 900
       MemorySize: 256
       Architectures: [arm64]
       Code: {S3Bucket: !Ref LambdaCodeBucket, S3Key: !Ref LambdaCodeKey}
@@ -128,6 +153,7 @@ Resources:
           WORKER_LOG_GROUP_NAME: !Ref WorkerLogGroupName
           SQS_QUEUE_URL: !Ref QueueUrl
           WORKER_PIPE_NAME: !Ref WorkerPipeName
+          DEPLOYMENT_ACCOUNT_ID: !Ref AWS::AccountId
           JOB_TTL_SECONDS: "604800"
           GUEST_JOB_SECONDS: "86400"
           GUEST_DAILY_JOB_LIMIT: "5"
@@ -135,6 +161,11 @@ Resources:
           ALLOWED_USER_SUB: !Ref AllowedUserSub
           ADMIN_EMAIL: !Ref AdminEmail
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+          RELEASE_EMAIL_SOURCE: !Ref ReleaseEmailSource
+          RELEASE_EMAIL_CONTACT_LIST: !Ref ReleaseEmailContactList
+          RELEASE_EMAIL_TOPIC: !Ref ReleaseEmailTopic
+          RELEASE_EMAIL_CONFIGURATION_SET: !Ref ReleaseEmailConfigurationSet
+          RELEASE_ANNOUNCEMENT_LIVE_ENABLED: !Ref ReleaseAnnouncementLiveEnabled
 
   ApiLogGroup:
     Type: AWS::Logs::LogGroup
@@ -202,7 +233,7 @@ Resources:
               Value: accelerometer=(), autoplay=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()
               Override: true
             - Header: Content-Security-Policy-Report-Only
-              Value: "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self' https://*.amazoncognito.com; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.amazonaws.com; connect-src 'self' https://*.execute-api.us-east-2.amazonaws.com https://*.amazonaws.com https://*.amazoncognito.com https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://*.hf.co; font-src 'self' data:; worker-src 'self' blob:; media-src 'self' blob:; manifest-src 'self'"
+              Value: "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self' https://*.amazoncognito.com; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.amazonaws.com; connect-src 'self' https://*.execute-api.us-east-2.amazonaws.com https://*.amazonaws.com https://*.amazoncognito.com https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://*.hf.co; font-src 'self' data:; worker-src 'self' blob:; media-src 'self' blob:; manifest-src 'self'"
               Override: true
 
   Distribution:
@@ -402,6 +433,34 @@ Resources:
       AuthorizationType: JWT
       AuthorizerId: !Ref JwtAuthorizer
       Target: !Sub integrations/${ApiIntegration}
+
+  MandalaJobsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /mandala/jobs
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub integrations/${ApiIntegration}
+  SpiralGraphJobsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /spiralgraph/jobs
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub integrations/${ApiIntegration}
+  # Keep the original logical ID for the legacy route. Renaming this resource
+  # makes CloudFormation try to create a duplicate RouteKey before deleting the
+  # existing route, which API Gateway rejects during an in-place update.
+  SpiralGrapJobsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /spiralgrap/jobs
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub integrations/${ApiIntegration}
   AccountJobsRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties:
@@ -451,6 +510,15 @@ Resources:
       AuthorizationType: JWT
       AuthorizerId: !Ref JwtAuthorizer
       Target: !Sub integrations/${ApiIntegration}
+
+  RerunAccountJobRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /account/jobs/{task_id}/rerun
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub integrations/${ApiIntegration}
   AdminJobsRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties: {ApiId: !Ref HttpApi, RouteKey: "GET /admin/jobs", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}
@@ -466,12 +534,24 @@ Resources:
   AdminUsersRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties: {ApiId: !Ref HttpApi, RouteKey: "GET /admin/users", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}
+  AdminObjectCountsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: "GET /admin/object-counts", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}
+  AdminReleaseAnnouncementRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: "GET /admin/release-announcement", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}
+  AdminAnnounceReleaseRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: "POST /admin/release-announcement/announce", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}
   AdminServiceControlGetRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties: {ApiId: !Ref HttpApi, RouteKey: "GET /admin/service-control", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}
   AdminServiceControlPostRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties: {ApiId: !Ref HttpApi, RouteKey: "POST /admin/service-control", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}
+  AdminStateTransitionsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: "GET /admin/state-transitions", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}
   CreateDepthPaletteRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties: {ApiId: !Ref HttpApi, RouteKey: "POST /account/depth-palettes", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}
@@ -496,6 +576,9 @@ Resources:
   GetColorDiscoveryGridRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties: {ApiId: !Ref HttpApi, RouteKey: "GET /color-discovery/grids/{grid_id}", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}
+  DeleteColorDiscoveryGridRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: "DELETE /color-discovery/grids/{grid_id}", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}
   ListColorDiscoveryGridsRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties: {ApiId: !Ref HttpApi, RouteKey: "GET /color-discovery/grids", AuthorizationType: JWT, AuthorizerId: !Ref JwtAuthorizer, Target: !Sub "integrations/${ApiIntegration}"}

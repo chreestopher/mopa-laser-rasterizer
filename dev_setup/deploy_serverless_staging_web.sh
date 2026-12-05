@@ -60,6 +60,15 @@ case "$GUEST_ACCESS_ENABLED" in
   true|false) ;;
   *) echo "SERVERLESS_GUEST_ACCESS_ENABLED must be true or false." >&2; exit 2 ;;
 esac
+RELEASE_EMAIL_SOURCE="${SERVERLESS_RELEASE_EMAIL_SOURCE:-}"
+RELEASE_EMAIL_CONTACT_LIST="${SERVERLESS_RELEASE_EMAIL_CONTACT_LIST:-}"
+RELEASE_EMAIL_TOPIC="${SERVERLESS_RELEASE_EMAIL_TOPIC:-}"
+RELEASE_EMAIL_CONFIGURATION_SET="${SERVERLESS_RELEASE_EMAIL_CONFIGURATION_SET:-}"
+RELEASE_ANNOUNCEMENT_LIVE_ENABLED="${SERVERLESS_RELEASE_ANNOUNCEMENT_LIVE_ENABLED:-false}"
+case "$RELEASE_ANNOUNCEMENT_LIVE_ENABLED" in
+  true|false) ;;
+  *) echo "SERVERLESS_RELEASE_ANNOUNCEMENT_LIVE_ENABLED must be true or false." >&2; exit 2 ;;
+esac
 
 output() {
   aws cloudformation describe-stacks --region "$REGION" --stack-name "$1" \
@@ -80,11 +89,17 @@ PIPE_NAME="${PIPE_ARN##*/}"
 BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf -- "$BUILD_DIR"' EXIT
 cp "$REPO_ROOT/serverless_api/handler.py" "$BUILD_DIR/handler.py"
+cp "$REPO_ROOT/lib/heat_reduction.py" "$BUILD_DIR/heat_reduction.py"
+mkdir -p "$BUILD_DIR/dev_setup" "$BUILD_DIR/docs/releases"
+cp "$REPO_ROOT/dev_setup/release_announcement_email.py" "$BUILD_DIR/dev_setup/release_announcement_email.py"
+printf '' > "$BUILD_DIR/dev_setup/__init__.py"
+cp "$REPO_ROOT/docs/releases/current-announcement.json" "$BUILD_DIR/docs/releases/current-announcement.json"
 BUILD_DIR="$BUILD_DIR" python3 -c 'import os,zipfile
 root=os.environ["BUILD_DIR"]
 with zipfile.ZipFile(os.path.join(root,"function.zip"),"w",zipfile.ZIP_DEFLATED) as archive:
-    info=zipfile.ZipInfo("handler.py",(1980,1,1,0,0,0)); info.external_attr=0o644<<16
-    archive.writestr(info,open(os.path.join(root,"handler.py"),"rb").read())'
+    for name in ("handler.py", "heat_reduction.py", "dev_setup/__init__.py", "dev_setup/release_announcement_email.py", "docs/releases/current-announcement.json"):
+        info=zipfile.ZipInfo(name,(1980,1,1,0,0,0)); info.external_attr=0o644<<16
+        archive.writestr(info,open(os.path.join(root,*name.split("/")),"rb").read())'
 CODE_DIGEST="$(sha256sum "$BUILD_DIR/function.zip" | cut -d' ' -f1)"
 CODE_KEY="web-deploy/api-${CODE_DIGEST}.zip"
 aws s3 cp "$BUILD_DIR/function.zip" "s3://$STATIC_BUCKET/$CODE_KEY" --region "$REGION" --only-show-errors
@@ -110,6 +125,11 @@ aws cloudformation deploy --region "$REGION" --stack-name "$WEB_STACK" \
     "LambdaCodeBucket=$STATIC_BUCKET" "LambdaCodeKey=$CODE_KEY" \
     "CognitoUserPoolId=$COGNITO_POOL_ID" "CognitoDomain=$COGNITO_DOMAIN" \
     "AdminEmail=$ADMIN_EMAIL" \
+    "ReleaseEmailSource=$RELEASE_EMAIL_SOURCE" \
+    "ReleaseEmailContactList=$RELEASE_EMAIL_CONTACT_LIST" \
+    "ReleaseEmailTopic=$RELEASE_EMAIL_TOPIC" \
+    "ReleaseEmailConfigurationSet=$RELEASE_EMAIL_CONFIGURATION_SET" \
+    "ReleaseAnnouncementLiveEnabled=$RELEASE_ANNOUNCEMENT_LIVE_ENABLED" \
     "AccessGateAuthorization=$ACCESS_GATE_AUTHORIZATION" \
     "GuestAccessEnabled=$GUEST_ACCESS_ENABLED" "AllowedUserSub=$ALLOWED_USER_SUB" \
     "DeploymentName=$DEPLOYMENT_NAME" "ApiFunctionName=$API_FUNCTION_NAME" \
@@ -125,6 +145,7 @@ python3 "$SCRIPT_DIR/build_serverless_community.py" "$BUILD_DIR/community-set" "
 python3 "$SCRIPT_DIR/build_serverless_experimental.py" \
   "$REPO_ROOT/templates/experimental_laboratories.html" "$BUILD_DIR/experimental-laboratories" "$PUBLIC_BASE_URL"
 python3 "$SCRIPT_DIR/build_serverless_docs.py" "$BUILD_DIR/docs" "$PUBLIC_BASE_URL"
+python3 "$SCRIPT_DIR/build_serverless_changelog.py" "$BUILD_DIR/changelog" "$PUBLIC_BASE_URL"
 python3 "$SCRIPT_DIR/build_serverless_seo.py" "$BUILD_DIR/seo" "$PUBLIC_BASE_URL"
 CLIENT_ID="$(output "$WEB_STACK" CognitoClientId)"
 DISTRIBUTION_ID="$(output "$WEB_STACK" DistributionId)"
@@ -135,9 +156,12 @@ if [ "${SERVERLESS_CONFIGURE_ARTIFACT_CORS:-false}" = "true" ]; then
   [ -z "$PRIMARY_HOSTNAME" ] || CORS_ORIGINS+=("https://$PRIMARY_HOSTNAME")
   [ -z "$ALTERNATE_HOSTNAME" ] || CORS_ORIGINS+=("https://$ALTERNATE_HOSTNAME")
   CORS_ALLOWED_ORIGINS="$(IFS=,; echo "${CORS_ORIGINS[*]}")"
-  CORS_CONFIGURATION="$(CORS_ALLOWED_ORIGINS="$CORS_ALLOWED_ORIGINS" python3 -c 'import json,os
+  CORS_CONFIGURATION="$(CORS_ALLOWED_ORIGINS="$CORS_ALLOWED_ORIGINS" CORS_ENVIRONMENT_LABEL="$ENVIRONMENT_LABEL" python3 -c 'import json,os
 origins=[value for value in os.environ["CORS_ALLOWED_ORIGINS"].split(",") if value]
-print(json.dumps({"CORSRules":[{"AllowedHeaders":["*"],"AllowedMethods":["POST"],"AllowedOrigins":origins,"ExposeHeaders":["ETag"],"MaxAgeSeconds":600}]},separators=(",",":")))')"
+rules=[{"AllowedHeaders":["*"],"AllowedMethods":["POST"],"AllowedOrigins":origins,"ExposeHeaders":["ETag"],"MaxAgeSeconds":600}]
+if os.environ["CORS_ENVIRONMENT_LABEL"] == "Serverless staging":
+    rules.append({"AllowedMethods":["GET"],"AllowedOrigins":["https://serverless-staging.mopa-laser-rasterizer.com"],"MaxAgeSeconds":600})
+print(json.dumps({"CORSRules":rules},separators=(",",":")))')"
   aws s3api put-bucket-cors --region "$REGION" --bucket "$BUCKET" \
     --cors-configuration "$CORS_CONFIGURATION"
   echo "Artifact upload CORS configured for: ${CORS_ORIGINS[*]}"
@@ -153,10 +177,58 @@ python3 -c 'import json,os; print(json.dumps({
  "client_id":os.environ["CLIENT_ID"], "cognito_domain":os.environ["COGNITO_DOMAIN"]
 },separators=(",",":")))' \
   > "$BUILD_DIR/config.json"
+aws s3 cp "$REPO_ROOT/serverless_web/staging-shell-v2.css" "s3://$STATIC_BUCKET/web/staging-shell-v2.css" \
+  --region "$REGION" --content-type text/css --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/changelog-v1.css" "s3://$STATIC_BUCKET/web/changelog-v1.css" \
+  --region "$REGION" --content-type text/css --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/output-rendering-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/output-rendering-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/jobs-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/jobs-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/submission-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/submission-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/artwork-preview-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/artwork-preview-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/panel-tiling-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/panel-tiling-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/palette-resources-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/palette-resources-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/shape-assets-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/shape-assets-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/flow-painter-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/flow-painter-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/geometry-controls-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/geometry-controls-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/image-style-matching-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/image-style-matching-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/session-api-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/session-api-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/form-state-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/form-state-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/ui-helpers-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/ui-helpers-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/material-input-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/material-input-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer-v4.js" "s3://$STATIC_BUCKET/web/rasterizer-v4.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/heat-reduction-v1.js" "s3://$STATIC_BUCKET/web/rasterizer/heat-reduction-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/submission-v2.js" "s3://$STATIC_BUCKET/web/rasterizer/submission-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer/form-state-v2.js" "s3://$STATIC_BUCKET/web/rasterizer/form-state-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/rasterizer-v5.js" "s3://$STATIC_BUCKET/web/rasterizer-v5.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/static/community-set-v1.js" "s3://$STATIC_BUCKET/web/static/community-set-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/static/docs-search-v1.js" "s3://$STATIC_BUCKET/web/static/docs-search-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
 aws s3 cp "$BUILD_DIR/seo/index.html" "s3://$STATIC_BUCKET/web/index.html" \
   --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
 aws s3 cp "$BUILD_DIR/seo/fauxlographic.html" "s3://$STATIC_BUCKET/web/fauxlographic.html" \
   --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/holographic-redirect-v1.js" "s3://$STATIC_BUCKET/web/holographic-redirect-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/holographic-redirect.html" "s3://$STATIC_BUCKET/web/holographic.html" \
   --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/holographic.js" "s3://$STATIC_BUCKET/web/holographic.js" \
@@ -165,6 +237,66 @@ aws s3 cp "$BUILD_DIR/seo/color-lab.html" "s3://$STATIC_BUCKET/web/color-lab.htm
   --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/color-lab.js" "s3://$STATIC_BUCKET/web/color-lab.js" \
   --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/custom-image-vectorizer-v1.js" "s3://$STATIC_BUCKET/web/custom-image-vectorizer-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/state-v1.js" "s3://$STATIC_BUCKET/web/mandala/state-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/state-v2.js" "s3://$STATIC_BUCKET/web/mandala/state-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/palette-routing-v1.js" "s3://$STATIC_BUCKET/web/mandala/palette-routing-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/geometry-v1.js" "s3://$STATIC_BUCKET/web/mandala/geometry-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/preview-v2.js" "s3://$STATIC_BUCKET/web/mandala/preview-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/preview-v3.js" "s3://$STATIC_BUCKET/web/mandala/preview-v3.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/asset-constraints-v2.js" "s3://$STATIC_BUCKET/web/mandala/asset-constraints-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/asset-constraints-v3.js" "s3://$STATIC_BUCKET/web/mandala/asset-constraints-v3.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/job-lifecycle-v1.js" "s3://$STATIC_BUCKET/web/mandala/job-lifecycle-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/job-lifecycle-v2.js" "s3://$STATIC_BUCKET/web/mandala/job-lifecycle-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/layer-editor-v2.js" "s3://$STATIC_BUCKET/web/mandala/layer-editor-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/layer-editor-v3.js" "s3://$STATIC_BUCKET/web/mandala/layer-editor-v3.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/layer-editor-v4.js" "s3://$STATIC_BUCKET/web/mandala/layer-editor-v4.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala/layer-editor-v5.js" "s3://$STATIC_BUCKET/web/mandala/layer-editor-v5.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala.js" "s3://$STATIC_BUCKET/web/mandala.js" \
+  --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/mandala.css" "s3://$STATIC_BUCKET/web/mandala.css" \
+  --region "$REGION" --content-type text/css --cache-control no-cache --only-show-errors
+aws s3 cp "$BUILD_DIR/seo/mandala.html" "s3://$STATIC_BUCKET/web/mandala.html" \
+  --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/spiralgraph/geometry-v2.js" "s3://$STATIC_BUCKET/web/spiralgraph/geometry-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/spiralgraph/hardware-preview-v2.js" "s3://$STATIC_BUCKET/web/spiralgraph/hardware-preview-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/spiralgraph/canvas-preview-v2.js" "s3://$STATIC_BUCKET/web/spiralgraph/canvas-preview-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/spiralgraph/drawing-editor-v2.js" "s3://$STATIC_BUCKET/web/spiralgraph/drawing-editor-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/spiralgraph/drawing-editor-v3.js" "s3://$STATIC_BUCKET/web/spiralgraph/drawing-editor-v3.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/spiralgraph/state-v2.js" "s3://$STATIC_BUCKET/web/spiralgraph/state-v2.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/spiralgraph/palette-routing-v1.js" "s3://$STATIC_BUCKET/web/spiralgraph/palette-routing-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/spiralgraph/job-lifecycle-v1.js" "s3://$STATIC_BUCKET/web/spiralgraph/job-lifecycle-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/spiralgraph.js" "s3://$STATIC_BUCKET/web/spiralgraph.js" \
+  --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/spiralgraph.css" "s3://$STATIC_BUCKET/web/spiralgraph.css" \
+  --region "$REGION" --content-type text/css --cache-control no-cache --only-show-errors
+aws s3 cp "$BUILD_DIR/seo/spiralgraph.html" "s3://$STATIC_BUCKET/web/spiralgraph.html" \
+  --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
+aws s3 cp "$BUILD_DIR/seo/spiralgrap.html" "s3://$STATIC_BUCKET/web/spiralgrap.html" \
+  --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/staging-shell.css" "s3://$STATIC_BUCKET/web/staging-shell.css" \
   --region "$REGION" --content-type text/css --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/static/machine_chrome.css" "s3://$STATIC_BUCKET/web/machine_chrome.css" \
@@ -183,17 +315,59 @@ aws s3 cp "$REPO_ROOT/static/depthmap_parallax.js" "s3://$STATIC_BUCKET/web/dept
   --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/static/depthmap_parallax_svg.js" "s3://$STATIC_BUCKET/web/depthmap_parallax_svg.js" \
   --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/static/depthmap_layered_relief.js" "s3://$STATIC_BUCKET/web/depthmap_layered_relief.js" \
+  --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/static/depthmap_lightburn.js" "s3://$STATIC_BUCKET/web/depthmap_lightburn.js" \
+  --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/depthmap_bootstrap.js" "s3://$STATIC_BUCKET/web/depthmap_bootstrap.js" \
   --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+# The integration module allows only the explicit staging and production origins;
+# controls require discovery of an extension packaged for the current origin.
+# Publish dependencies before the History document.
+aws s3 cp "$REPO_ROOT/serverless_web/lightburn-integration.js" "s3://$STATIC_BUCKET/web/lightburn-integration.js" \
+  --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/lightburn-integration.css" "s3://$STATIC_BUCKET/web/lightburn-integration.css" \
+  --region "$REGION" --content-type text/css --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/history.html" "s3://$STATIC_BUCKET/web/history.html" \
   --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/history.js" "s3://$STATIC_BUCKET/web/history.js" \
   --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+if [ "$ENVIRONMENT_LABEL" = "Serverless staging" ]; then
+  # Isolated extension POC; dependencies precede the page. Never publish to production.
+  aws s3 cp "$REPO_ROOT/serverless_web/lightburn-connection-test.js" "s3://$STATIC_BUCKET/web/lightburn-connection-test.js" \
+    --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+  aws s3 cp "$REPO_ROOT/serverless_web/lightburn-connection-test.css" "s3://$STATIC_BUCKET/web/lightburn-connection-test.css" \
+    --region "$REGION" --content-type text/css --cache-control no-cache --only-show-errors
+  aws s3 cp "$REPO_ROOT/serverless_web/lightburn-connection-test.html" "s3://$STATIC_BUCKET/web/lightburn-connection-test.html" \
+    --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
+fi
 aws s3 cp "$REPO_ROOT/serverless_web/admin.html" "s3://$STATIC_BUCKET/web/admin.html" \
   --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/admin.js" "s3://$STATIC_BUCKET/web/admin.js" \
   --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/admin.css" "s3://$STATIC_BUCKET/web/admin.css" \
+  --region "$REGION" --content-type text/css --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/lightburn-page-bridge.js" "s3://$STATIC_BUCKET/web/lightburn-page-bridge.js" \
+  --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+EXTENSION_ENVIRONMENT=production
+if [ "$ENVIRONMENT_LABEL" = "Serverless staging" ]; then EXTENSION_ENVIRONMENT=staging; fi
+python3 "$REPO_ROOT/dev_setup/package_lightburn_extension.py" --output "$BUILD_DIR/lightburn-extension.zip" \
+  --origin "$PUBLIC_BASE_URL" --environment "$EXTENSION_ENVIRONMENT" --guide-output "$BUILD_DIR/lightburn-extension.html"
+aws s3 cp "$BUILD_DIR/lightburn-extension.zip" "s3://$STATIC_BUCKET/web/downloads/mopa-lightburn-extension-beta.zip" \
+  --content-type application/zip --cache-control no-cache --region "$REGION" --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/lightburn-extension-guide.css" "s3://$STATIC_BUCKET/web/lightburn-extension-guide.css" \
+  --content-type text/css --cache-control no-cache --region "$REGION" --only-show-errors
+aws s3 cp "$BUILD_DIR/lightburn-extension.html" "s3://$STATIC_BUCKET/web/lightburn-extension.html" \
+  --content-type text/html --cache-control no-cache --region "$REGION" --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/lightburn-palette-model.js" "s3://$STATIC_BUCKET/web/lightburn-palette-model.js" \
+  --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/lightburn-processing-model.js" "s3://$STATIC_BUCKET/web/lightburn-processing-model.js" \
+  --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/lightburn-processing-import.js" "s3://$STATIC_BUCKET/web/lightburn-processing-import.js" \
+  --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/lightburn-palette-import.js" "s3://$STATIC_BUCKET/web/lightburn-palette-import.js" \
+  --region "$REGION" --content-type application/javascript --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/lightburn-palette-import.css" "s3://$STATIC_BUCKET/web/lightburn-palette-import.css" \
   --region "$REGION" --content-type text/css --cache-control no-cache --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/vault.html" "s3://$STATIC_BUCKET/web/vault.html" \
   --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
@@ -203,7 +377,11 @@ aws s3 cp "$BUILD_DIR/community-set" "s3://$STATIC_BUCKET/web/community-set" \
   --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
 aws s3 cp "$BUILD_DIR/experimental-laboratories" "s3://$STATIC_BUCKET/web/experimental-laboratories" \
   --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
+aws s3 cp "$REPO_ROOT/serverless_web/release-story-v1.js" "s3://$STATIC_BUCKET/web/release-story-v1.js" \
+  --region "$REGION" --content-type application/javascript --cache-control public,max-age=31536000,immutable --only-show-errors
 aws s3 cp "$REPO_ROOT/serverless_web/release-story.html" "s3://$STATIC_BUCKET/web/release-story" \
+  --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
+aws s3 cp "$BUILD_DIR/changelog" "s3://$STATIC_BUCKET/web/changelog" \
   --region "$REGION" --content-type text/html --cache-control no-cache --only-show-errors
 # Upload release-story media sequentially so large video transfers do not
 # compete for local CPU, disk, and network resources during deployment.

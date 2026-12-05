@@ -33,20 +33,24 @@
 
   const routes = [
     { href: "/", label: "Rasterizer", match: path => ["/", "/laser-engraving-tool", "/color-laser-engraving-tool"].includes(path) },
-    { href: "/experimental-laboratories", label: "Experimental Laboratories", match: path => ["/experimental-laboratories", "/fauxlographic.html", "/depthmap.html", "/color-lab.html", "/depthmap-relief-engraving-tool"].includes(path) },
+    { href: "/experimental-laboratories", label: "Experimental Laboratories", match: path => ["/experimental-laboratories", "/fauxlographic.html", "/depthmap.html", "/color-lab.html", "/mandala.html", "/spiralgraph.html", "/spiralgrap.html", "/depthmap-relief-engraving-tool"].includes(path) },
     { href: "/history.html", label: "Job History", match: path => path === "/history.html" },
     { href: "/vault.html", label: "Swatch Palette Vault", match: path => path === "/vault.html" },
     { href: "/community-set", label: "Community Set", match: path => path === "/community-set" },
-    { href: "/docs", label: "Docs", match: path => path === "/docs" || path.startsWith("/docs/") || path === "/release-story" },
+    { href: "/docs", label: "Docs", match: path => path === "/docs" || path.startsWith("/docs/") || path === "/release-story" || path === "/changelog" || path === "/lightburn-extension.html" },
   ];
   const pageHeroes = {
+    "/lightburn-extension.html": ["Browser extension beta", "Connect Rasterizer to LightBurn", "Bring settings from your LightBurn Material Library into Rasterizer palettes, and load finished projects into LightBurn directly from Job History. The extension connects this website to LightBurn running on the same computer.", "Beta - Chrome and Microsoft Edge - Desktop"],
     "/": ["Serverless raster processing", "MOPA Laser Rasterizer", "Turn artwork into a laser-ready color engraving project using your saved Material Libraries and palettes.", isStagingEnvironment ? "Production-parity staging" : "Production service"],
     "/fauxlographic.html": ["Directional engraving workflow", "Fauxlographic Etching Lab", "Map artwork through a saved Fauxlographic Palette and its LightBurn Material Library.", "Experimental - active development"],
     "/depthmap.html": ["Client-side monocular depth estimation", "Depth Map Generator", "Estimate relative scene depth from a single image, inspect a relief-style projection, adjust the usable range, and export grayscale depth maps for further preparation.", "Experimental - active development"],
     "/color-lab.html": ["Controlled laser color experiments", "Color Lab", "Sweep two laser parameters at a time, measure engraved test grids, refine promising settings, and save repeatable results for your exact equipment and material.", isStagingEnvironment ? "Experimental - staging port" : "Experimental - verify all output"],
+    "/mandala.html": ["Layered radial vector construction", "Layered Mandala Lab", "Build physically stackable radial artwork from built-in or custom SVG motifs, preview every layer, and generate retained projects for review.", "Experimental - active development"],
+    "/spiralgraph.html": ["Classic rolling-gear vector construction", "SpiralGraph Lab", "Combine virtual plates, gears, pen holes, start marks, and custom closed tracks into layered laser-ready patterns.", "Experimental - active development"],
+    "/spiralgrap.html": ["Classic rolling-gear vector construction", "SpiralGraph Lab", "This laboratory has moved to its correctly spelled URL.", "Redirecting"],
     "/experimental-laboratories": ["Workflows under active development", "Experimental Laboratories", "Explore engraving tools that extend beyond the standard Rasterizer workflow, including diffraction artwork and depth-relief preparation.", "Experimental - verify all output"],
     "/history.html": ["Retained account processing", "Job History", "Review serverless runs, processing logs, parameters, and downloads retained for the last seven days.", "Authenticated workspace"],
-    "/vault.html": ["Account-owned laser parameters", "Swatch Palette Vault", "Manage Material Libraries, Color Palettes, Hatch Palettes, Depth Palettes, and Fauxlographic Palettes.", "Authenticated workspace"],
+    "/vault.html": ["Account-owned laser parameters", "Swatch Palette Vault", "Manage Color, Hatch, Processing, Depth, and Fauxlographic Palettes.", "Authenticated workspace"],
     "/community-set": ["Anonymous shared settings", "Community Set", "Explore settings voluntarily shared by laser operators using similar machines, lenses, and materials.", "Authenticated workspace"],
     "/admin.html": ["Private operational visibility", "Administration", "Review seven-day job activity, inspect retained logs, manage waiting jobs, and view the Cognito user directory.", "Authorized operator only"],
   };
@@ -63,15 +67,19 @@
   function render() {
     if (document.querySelector(".staging-shell")) return;
     const isDocs = location.pathname === "/docs" || location.pathname.startsWith("/docs/");
-    const pageClass = location.pathname === "/history.html" ? "staging-history"
+    const pageClass = location.pathname === "/lightburn-extension.html" ? "staging-extension-guide"
+      : location.pathname === "/history.html" ? "staging-history"
       : location.pathname === "/vault.html" ? "staging-vault"
       : location.pathname === "/community-set" ? "staging-community"
       : location.pathname === "/admin.html" ? "staging-admin"
       : location.pathname === "/depthmap.html" ? "staging-depthmap"
       : location.pathname === "/color-lab.html" ? "staging-color-lab"
+      : location.pathname === "/mandala.html" ? "staging-mandala"
+      : ["/spiralgraph.html", "/spiralgrap.html"].includes(location.pathname) ? "staging-spiralgrap"
       : location.pathname === "/experimental-laboratories" ? "staging-experimental"
       : location.pathname === "/fauxlographic.html" ? "staging-holographic"
       : location.pathname === "/release-story" ? "staging-release-story"
+      : location.pathname === "/changelog" ? "staging-changelog"
       : location.pathname === "/" ? "staging-home" : "";
     if (pageClass) {
       document.body.classList.add("staging-prototype", pageClass);
@@ -153,8 +161,16 @@
       powerSwitch.classList.toggle("is-on", authenticated);
       account.querySelector("span:last-child").textContent = authenticated ? "Operator authorized" : "Operator access, sign in";
     };
+    const reconcileAuthIndicator = () => {
+      updateAuthIndicator(Boolean(localStorage.getItem("id_token")));
+    };
     window.stagingShellSetAuthenticated = updateAuthIndicator;
     updateAuthIndicator(signedIn);
+    addEventListener("pageshow", reconcileAuthIndicator);
+    addEventListener("focus", reconcileAuthIndicator);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) reconcileAuthIndicator();
+    });
     const beginLogin = async () => {
       try {
         const config = await fetch("/config.json", { cache: "no-store" }).then(response => response.json());
@@ -191,7 +207,12 @@
     const account = header.querySelector(".machine-power-toggle a");
     account.addEventListener("click", async event => {
       event.preventDefault();
-      if (!localStorage.getItem("id_token")) {
+      const authenticated = Boolean(localStorage.getItem("id_token"));
+      if (authenticated && !account.classList.contains("authorized")) {
+        updateAuthIndicator(true);
+        return;
+      }
+      if (!authenticated) {
         await beginLogin();
         return;
       }

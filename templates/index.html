@@ -475,6 +475,7 @@
     <ul>
       <li><a href="/docs/fauxlogram-tutorial">MOPA Madness: Fauxlographic Engraving</a></li>
       <li><a href="/docs/multi-geometry-rasterizer-guide">Geometric Alchemy: Multi-Geometry Jobs</a></li>
+      <li><a href="/docs/manual-krasnow-geometry-workflow">Build Krasnow Grating Geometry by Hand</a></li>
     </ul>
   </nav>
 
@@ -563,6 +564,17 @@
     </div>
     </div>    
 
+    <div>
+      <div><label for="white_is">White Is:</label></div>
+      <div>
+        <select id="white_is" name="white_is">
+          <option value="engraved" selected>Engraved with White</option>
+          <option value="unengraved">Unengraved</option>
+        </select>
+        <p class="field-help">Engraved with White includes pure-white artwork pixels in normal color matching. Unengraved produces no geometry for pure-white pixels, including on backing layers.</p>
+      </div>
+    </div>
+
   <div>
     <div>
       <label for="image_preset">6. Choose your image style</label>
@@ -581,9 +593,7 @@
           <option value="abstract_glitch">Digital Glitch</option>
           <option value="abstract_deep_fryer">Deep Fryer</option>
           <option value="abstract_shattered">Shattered</option>
-          <option value="abstract_halftone_newsprint">Halftone Newsprint</option>
           <option value="abstract_optical_color_mix">Optical Color Mix</option>
-          <option value="abstract_krasnow_grating">Krasnow Color Grating</option>
           <option value="abstract_none">Abstract: None</option>
         </optgroup>
       </select>
@@ -675,13 +685,6 @@
           ['rotation', 22, 0, 180, 1], ['break_origin_x', .5, 0, 1, .01],
           ['break_origin_y', .35, 0, 1, .01], ['seed', 1, 0, 999999, 1]]
       },
-      halftone_newsprint: {
-        description: 'Rebuilds the artwork as a shared halftone matrix. Darker areas receive larger dots, and the marks can be circles or squares. Black Only places every mark on the official Black layer for a conventional monochrome halftone; otherwise each cell uses its matching color swatch. Cell Size MM sets the physical matrix pitch; Minimum and Maximum Dot Ratio limit mark size; Tone Curve and Contrast shape the tonal response; Grid Angle rotates the matrix; Square Dots changes the circular marks to squares; Invert reverses light and dark.',
-        toggles: [['black_only', false], ['square_dots', false], ['invert', false]],
-        controls: [['cell_size_mm', .6, .2, 5, .05], ['minimum_dot_ratio', .5, 0, .8, .01],
-          ['maximum_dot_ratio', .92, .1, 1, .01], ['tone_curve', .75, .2, 5, .05],
-          ['contrast', .8, .2, 3, .05], ['grid_angle', 0, -45, 45, 1]]
-      },
       optical_color_mix: {
         description: 'Keeps ordinary continuous vector geometry wherever available palette swatches adequately represent the source. Only colors that benefit from a calculated two-swatch mixture become a shared dot matrix. Turn off Keep Available Colors as Vectors to render the entire artwork with dots. Lab is the recommended model; RGB and HSV provide alternate matching behavior. Dot Pitch and Mixing Cell Dots control physical scale and ratio precision. Direct Color Preference controls how strongly the filter favors normal vectors. Hue Shift, Saturation Gain, Brightness Gamma, Dot Influence, and Neutral Bias provide approximate compensation when physical laser colors differ from their declared swatches.',
         selects: [['mixing_model', 'lab', [['lab', 'Perceptual Lab'], ['rgb', 'Linear RGB'], ['hsv', 'Creative HSV']]]],
@@ -694,7 +697,7 @@
       },
       krasnow_grating: {
         selects: [['cell_shape', 'square', [['square', 'Square'], ['hexagon', 'Hexagon'], ['triangle', 'Triangle'], ['diamond', 'Diamond / Rhombus'], ['skull', 'Skull'], ['heart', 'Heart'], ['space_invader', 'Space Invader'], ['ghost', 'Ghost'], ['bat', 'Bat'], ['alien_head', 'Alien Head'], ['paw_print', 'Paw Print'], ['fish_scale', 'Fish Scale'], ['puzzle_piece', 'Puzzle Piece']]]],
-        toggles: [['preserve_black', true]],
+        toggles: [['preserve_black', true], ['tight_pack_geometry', false]],
         description: 'Transforms the color-separated artwork into open parallel-line patches and distributes corrected grating levels across the available LightBurn layers. The Material Library entry matching Fauxlographic is treated as the machine-specific 1.00 µm calibration anchor. Each output layer receives an independent copy that preserves the anchor power, frequency, pulse width, passes, and other values while scaling speed for a target pitch between approximately 0.55 and 1.55 µm. Speed Spread scales each layer\'s deviation around the anchor: 0 gives every layer the anchor speed, 1 uses the normal calculated range, and 2 doubles the variation without moving the 1.00 µm layer. With a 300 mm/s anchor and Speed Spread 1 this yields 165–465 mm/s, following Ben Krasnow\'s fixed-frequency progression. Hue Line Spacing Minimum and Maximum vary visible line density using an approximate wavelength ordering: violet and blue use spacing near the minimum while red uses spacing near the maximum. Purple and magenta use a continuous violet-to-red proxy because they do not have a single spectral wavelength. Equal values preserve uniform spacing, and low-saturation swatches continue to use Line Spacing. These controls affect visible hatch spacing; the calibrated microscopic diffraction pitch remains controlled by the carrier settings. Preserve Black keeps source Black as normal Black geometry with its Black laser setting. Turn it off to convert Black regions into gratings and clone the Fauxlographic setting onto the Black LightBurn layer like every other carrier.',
         controls: [['speed_spread', 1, 0, 2, .001], ['gradient_top', 165, 0, 255, 1], ['gradient_bottom', 90, 0, 255, 1],
           ['gradient_curve', 1, .2, 5, .05], ['hue_rotation', .13, 0, 1, .01],
@@ -945,6 +948,7 @@
         pixel_square_mm: document.getElementById('pixel_square_mm').value,
         new_width: newWidthInput.value,
         new_height: newHeightInput.value,
+        white_is: document.getElementById('white_is').value,
         image_preset: document.getElementById('image_preset').value,
         selected_color_hexes: Array.from(selectedColorHexes),
         color_name_overrides: JSON.parse(colorNameOverrides.value || '{}'),
@@ -967,6 +971,7 @@
         document.getElementById('pixel_square_mm').value = preferences.pixel_square_mm ?? document.getElementById('pixel_square_mm').value;
         newWidthInput.value = preferences.new_width ?? newWidthInput.value;
         newHeightInput.value = preferences.new_height ?? newHeightInput.value;
+        if (['engraved', 'unengraved'].includes(preferences.white_is)) document.getElementById('white_is').value = preferences.white_is;
         if (preferences.image_preset) document.getElementById('image_preset').value = preferences.image_preset;
         paletteCards.forEach(card => {
           const hex = card.querySelector('.color-hex').textContent.trim().toUpperCase();
@@ -1137,7 +1142,7 @@
       const loadSavedMaterialLibraries = () => fetch('/account/material-libraries', { credentials: 'same-origin' })
         .then(response => response.ok ? response.json() : null)
         .then(data => {
-          const libraries = data?.libraries || [];
+          const libraries = (data?.libraries || []).filter(library => library.library_intent !== 'processing_palette');
           if (!libraries.length) return;
           savedMaterialLibrariesById = new Map(libraries.map(library => [library.library_id, library]));
           savedMaterialLibraryRow.hidden = false;
@@ -1229,6 +1234,7 @@
           document.getElementById('pixel_square_mm').value = settings.pixel_square_mm || '1';
           newWidthInput.value = settings.new_width ?? '0';
           newHeightInput.value = settings.new_height ?? '0';
+          if (['engraved', 'unengraved'].includes(settings.white_is)) document.getElementById('white_is').value = settings.white_is;
           document.getElementById('image_preset').value = settings.image_preset || 'cartoon';
           sessionStorage.setItem(materialNameKey, materialInput.value.trim());
           paletteCards.forEach(card => {

@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -11,16 +12,20 @@ ROOT = Path(__file__).resolve().parents[1]
 class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
     def test_serverless_rasterizer_supports_explicit_svg_only_jobs(self):
         page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+        script = (ROOT / "serverless_web" / "rasterizer-v4.js").read_text(encoding="utf-8")
+        palette = (ROOT / "serverless_web" / "rasterizer" / "palette-resources-v1.js").read_text(encoding="utf-8")
+        submission = (ROOT / "serverless_web" / "rasterizer" / "submission-v1.js").read_text(encoding="utf-8")
         handler = (ROOT / "serverless_api" / "handler.py").read_text(encoding="utf-8")
         worker = (ROOT / "worker.py").read_text(encoding="utf-8")
 
         self.assertIn('<option value="svg">SVG-Only (no laser settings)</option>', page)
-        self.assertIn("function svgOnlySelected(){return selectedAsset().kind==='svg'}", page)
-        self.assertIn("material_key:grant.material?.key||''", page)
-        self.assertIn("svg_only:svgOnly", page)
+        self.assertIn("export function svgOnlySelected()", palette)
+        self.assertIn("return selectedAsset().kind === 'svg';", palette)
+        self.assertIn("material_key: grant.material?.key || ''", submission)
+        self.assertIn("svg_only: svgOnly", submission)
         self.assertIn('result["material"] = (None if svg_only else', handler)
         self.assertIn('data["svg_only"] = "true" if svg_only else "false"', handler)
-        self.assertIn('key for key in (artwork_key, material_key, recipe_input_key) if key', handler)
+        self.assertIn('key for key in (artwork_key, thumbnail_key, material_key, recipe_input_key) if key', handler)
         self.assertIn('if not svg_only:', worker)
         self.assertIn('None if svg_only else material_path', worker)
 
@@ -39,13 +44,14 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
 
     def test_raster_preset_controls_align_values_above_full_width_sliders(self):
         page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+        script = (ROOT / "serverless_web" / "rasterizer" / "image-style-matching-v1.js").read_text(encoding="utf-8")
 
         self.assertIn(".filter-control{display:grid;grid-template-columns:minmax(0,1fr)", page)
         self.assertIn(".filter-control label{display:grid;grid-template-columns:minmax(0,1fr) 88px", page)
         self.assertIn(".filter-control input[type=number]{width:88px;justify-self:end;text-align:right}", page)
         self.assertIn(".filter-control input[type=range]{display:block;width:100%", page)
-        self.assertIn("row.setAttribute('role','group')", page)
-        self.assertIn("row.setAttribute('aria-label',settingLabel)", page)
+        self.assertIn("row.setAttribute('role','group')", script)
+        self.assertIn("row.setAttribute('aria-label',settingLabel)", script)
 
         shared_styles = (ROOT / "serverless_web" / "staging-pages.css").read_text(encoding="utf-8")
         self.assertIn("body.staging-home fieldset>label", shared_styles)
@@ -64,10 +70,11 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
             node for node in tree.body
             if isinstance(node, ast.FunctionDef) and node.name in {
                 "effective_lightburn_settings", "material_summary",
+                "lightburn_entry_path", "lightburn_entry_ref",
                 "normalize_imported_material_descriptions",
             }
         ]
-        namespace = {"ET": ET}
+        namespace = {"ET": ET, "hashlib": hashlib}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(handler_path), "exec"), namespace)
         library = b'''<LightBurnLibrary><Material name="Steel">
             <Entry Desc="white"><CutSetting><name Value="white"/></CutSetting></Entry>
@@ -94,16 +101,78 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
             handler_path.read_text(encoding="utf-8"),
         )
 
+    def test_hierarchical_processing_library_preserves_material_categories(self):
+        handler_path = ROOT / "serverless_api" / "handler.py"
+        tree = ast.parse(handler_path.read_text(encoding="utf-8"))
+        functions = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in {
+                "effective_lightburn_settings", "lightburn_entry_path", "lightburn_entry_ref",
+                "material_summary", "normalize_imported_material_descriptions",
+            }
+        ]
+        namespace = {"ET": ET, "hashlib": hashlib}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(handler_path), "exec"), namespace)
+        library = b'''<LightBurnLibrary><Material name="100w">
+            <Entry Thickness="-1.0000" Desc="CUT"><CutSetting type="Cut"><LinkPath Value="100w/Leather/CUT"/></CutSetting></Entry>
+            <Entry Thickness="-1.0000" Desc="CUT"><CutSetting type="Cut"><LinkPath Value="100w/Carbon Fiber/CUT"/></CutSetting></Entry>
+            <Entry Thickness="-1.0000" Desc="Photo"><CutSetting type="Image"><LinkPath Value="100w/Paper/Cardstock/Photo"/><cleanupPass Value="2"/><SubLayer type="Scan"><maxPower Value="20"/><numPasses Value="4"/><isCleanup Value="1"/></SubLayer></CutSetting></Entry>
+        </Material></LightBurnLibrary>'''
+
+        normalized, adjustments = namespace["normalize_imported_material_descriptions"](library)
+        summary = namespace["material_summary"](normalized)
+
+        self.assertEqual(adjustments, [])
+        self.assertEqual([entry["description"] for entry in summary["entries"]], ["CUT", "CUT", "Photo"])
+        self.assertEqual(
+            [entry["material"] for entry in summary["entries"]],
+            ["Leather", "Carbon Fiber", "Paper / Cardstock"],
+        )
+        self.assertEqual(summary["material_names"], ["100w"])
+        self.assertEqual(summary["logical_material_names"], ["Leather", "Carbon Fiber", "Paper / Cardstock"])
+        self.assertEqual(len({entry["entry_ref"] for entry in summary["entries"]}), 3)
+        self.assertEqual(summary["entries"][2]["settings"]["cleanupPass"], "2")
+        self.assertEqual(summary["entries"][2]["sub_layers"], [{
+            "type": "Scan",
+            "settings": {"maxPower": "20", "numPasses": "4", "isCleanup": "1"},
+        }])
+
+    def test_standard_thickness_path_is_not_treated_as_nested_material(self):
+        handler_path = ROOT / "serverless_api" / "handler.py"
+        tree = ast.parse(handler_path.read_text(encoding="utf-8"))
+        functions = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in {
+                "effective_lightburn_settings", "lightburn_entry_path", "lightburn_entry_ref", "material_summary",
+            }
+        ]
+        namespace = {"ET": ET, "hashlib": hashlib}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(handler_path), "exec"), namespace)
+        library = b'''<LightBurnLibrary><Material name="Steel">
+            <Entry Thickness="3.0000" Desc="Cut"><CutSetting type="Cut"><LinkPath Value="Steel/3.0000/Cut"/></CutSetting></Entry>
+        </Material></LightBurnLibrary>'''
+
+        summary = namespace["material_summary"](library)
+
+        self.assertEqual(summary["entries"][0]["material"], "Steel")
+        self.assertEqual(summary["entries"][0]["material_path"], [])
+        renamed = library.replace(b'name="Steel"', b'name="Stainless"').replace(
+            b'Value="Steel/3.0000/Cut"', b'Value="Stainless/3.0000/Cut"'
+        )
+        renamed_summary = namespace["material_summary"](renamed)
+        self.assertEqual(summary["entries"][0]["entry_ref"], renamed_summary["entries"][0]["entry_ref"])
+
     def test_material_import_retains_only_the_selected_material(self):
         handler_path = ROOT / "serverless_api" / "handler.py"
         tree = ast.parse(handler_path.read_text(encoding="utf-8"))
         functions = [
             node for node in tree.body
             if isinstance(node, ast.FunctionDef) and node.name in {
-                "effective_lightburn_settings", "material_summary", "retain_selected_material"
+                "effective_lightburn_settings", "lightburn_entry_path", "lightburn_entry_ref",
+                "material_summary", "retain_selected_material"
             }
         ]
-        namespace = {"ET": ET}
+        namespace = {"ET": ET, "hashlib": hashlib}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(handler_path), "exec"), namespace)
         library = b'<LightBurnLibrary><Material name="Steel"><Entry Desc="Hatch"><CutSetting type="Scan"/></Entry></Material><Material name="Brass"><Entry Desc="Hatch"><CutSetting type="Scan"/></Entry></Material></LightBurnLibrary>'
 
@@ -243,10 +312,11 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
         color_lab = (ROOT / "serverless_web" / "color-lab.html").read_text(encoding="utf-8")
         styles = (ROOT / "serverless_web" / "staging-pages.css").read_text(encoding="utf-8")
 
-        self.assertEqual(page.count('class="lab-card"'), 3)
+        self.assertEqual(page.count('class="lab-card"'), 5)
         self.assertIn("<h2>Color Lab</h2>", page)
         self.assertLess(page.index("<h2>Color Lab</h2>"), page.index("<h2>Fauxlographic Etching Lab</h2>"))
         self.assertLess(page.index("<h2>Color Lab</h2>"), page.index("<h2>Depthmap/Relief Engraving Lab</h2>"))
+        self.assertIn("<h2>Layered Mandala Lab</h2>", page)
         self.assertIn('href="/color-discovery">Open Color Lab</a>', page)
         self.assertIn("'href=\"/color-discovery\"', 'href=\"/color-lab.html\"'", builder)
         self.assertIn('$BUILD_DIR/seo/color-lab.html', deploy)
@@ -254,6 +324,19 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
         self.assertIn("Color Discovery Workflow", color_lab)
         self.assertIn("body.staging-experimental .lab-card h2{color:#e4e3cf!important", styles)
         self.assertIn("body.staging-experimental .staging-page-shell{width:100%;max-width:none}", styles)
+
+    def test_shared_page_typography_defaults_match_established_machine_styles(self):
+        styles = (ROOT / "serverless_web" / "staging-pages.css").read_text(encoding="utf-8")
+
+        self.assertIn("--staging-title-ink:#e4e3cf", styles)
+        self.assertIn("--staging-label-ink:#8ee474", styles)
+        self.assertIn("--staging-muted-ink:#bfc4b6", styles)
+        self.assertIn('h2{color:var(--staging-title-ink);font:500 clamp(1.35rem,3vw,2rem)/1.08 Impact', styles)
+        self.assertIn('label{color:var(--staging-label-ink);font:700 .78rem "Courier New",monospace', styles)
+        self.assertIn("input,body.staging-prototype select{color:var(--staging-body-ink)!important", styles)
+        self.assertIn("body.light-machine.staging-prototype{--staging-title-ink:#20221e;--staging-label-ink:#286d24", styles)
+        self.assertNotIn("legend,body.staging-prototype h2{color:#efb94f", styles)
+        self.assertNotIn("body.staging-prototype label{color:#efb94f", styles)
         self.assertIn("body.light-machine.staging-experimental .lab-card h2{color:#20221e!important", styles)
 
     def test_depthmap_lab_uses_cream_display_titles(self):
@@ -290,14 +373,16 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
 
     def test_community_set_uses_shared_typography_without_an_inner_panel(self):
         page = (ROOT / "templates" / "community_set.html").read_text(encoding="utf-8")
+        script = (ROOT / "static" / "community-set-v1.js").read_text(encoding="utf-8")
         styles = (ROOT / "serverless_web" / "staging-pages.css").read_text(encoding="utf-8")
 
-        self.assertIn("const crossHatchIndex = discoveredParameters.findIndex", page)
-        self.assertIn("const parametersThroughCrossHatch = crossHatchIndex >= 0 ? discoveredParameters.slice(0,crossHatchIndex + 1)", page)
-        self.assertIn("const typeParameter = discoveredParameters.find", page)
-        self.assertIn("[...parametersThroughCrossHatch,typeParameter]", page)
-        self.assertNotIn("...parameters.map(labelFor),'Notes'", page)
-        self.assertNotIn("notes.className='notes-cell'", page)
+        self.assertIn("const crossHatchIndex = discoveredParameters.findIndex", script)
+        self.assertIn("const parametersThroughCrossHatch = crossHatchIndex >= 0 ? discoveredParameters.slice(0,crossHatchIndex + 1)", script)
+        self.assertIn("const typeParameter = discoveredParameters.find", script)
+        self.assertIn("[...parametersThroughCrossHatch,typeParameter]", script)
+        self.assertNotIn("...parameters.map(labelFor),'Notes'", script)
+        self.assertNotIn("notes.className='notes-cell'", script)
+        self.assertIn('<script src="/static/community-set-v1.js"></script>', page)
         self.assertIn("body.staging-community .community-panel{padding:0!important;border:0!important;background:transparent!important;box-shadow:none!important}", styles)
         self.assertIn("body.staging-community .community-panel h2,body.staging-community .community-panel h3{color:#e4e3cf!important", styles)
         self.assertIn("body.staging-community .community-search label,body.staging-community .privacy-note strong,body.staging-community th{color:#8ee474!important", styles)
@@ -401,6 +486,9 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
 
     def test_rasterizer_holographic_palette_replaces_image_controls_with_lab_settings(self):
         page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+        script = (ROOT / "serverless_web" / "rasterizer-v4.js").read_text(encoding="utf-8")
+        palette = (ROOT / "serverless_web" / "rasterizer" / "palette-resources-v1.js").read_text(encoding="utf-8")
+        submission = (ROOT / "serverless_web" / "rasterizer" / "submission-v1.js").read_text(encoding="utf-8")
         handler = (ROOT / "serverless_api" / "handler.py").read_text(encoding="utf-8")
         worker = (ROOT / "worker.py").read_text(encoding="utf-8")
         holographic = (ROOT / "routes" / "holographic.py").read_text(encoding="utf-8")
@@ -408,9 +496,9 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
         self.assertIn('id="holographicRasterSettings"', page)
         self.assertIn('id="rasterHoloCutMode"', page)
         self.assertIn('id="rasterHoloBlack"', page)
-        self.assertIn("holographicSettings.classList.toggle('hidden',!selectedRecipe)", page)
-        self.assertIn("cut_mode:recipe?document.querySelector('#rasterHoloCutMode').value:'setting'", page)
-        self.assertIn("preserve_black_outlines:recipe&&document.querySelector('#rasterHoloBlack').checked", page)
+        self.assertIn("holographicSettings.classList.toggle('hidden', !selectedRecipe)", palette)
+        self.assertIn("cutMode: recipe ? element('#rasterHoloCutMode').value : 'setting'", submission)
+        self.assertIn("preserveBlackOutlines: recipe && element('#rasterHoloBlack').checked", submission)
         self.assertIn('embedded_black_name = "Rasterizer Preserved Black"', handler)
         self.assertIn('"cut_mode": cut_mode', handler)
         self.assertIn('"preserve_black_outlines": preserve_black_outlines', handler)
@@ -430,24 +518,41 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
 
     def test_all_rasterizer_downloads_are_svg_first_and_uniform_filename_buttons(self):
         handler = (ROOT / "serverless_api" / "handler.py").read_text(encoding="utf-8")
-        rasterizer = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+        rasterizer_page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+        rasterizer = (ROOT / "serverless_web" / "rasterizer-v4.js").read_text(encoding="utf-8")
+        output_rendering = (
+            ROOT / "serverless_web" / "rasterizer" / "output-rendering-v1.js"
+        ).read_text(encoding="utf-8")
+        jobs = (ROOT / "serverless_web" / "rasterizer" / "jobs-v1.js").read_text(encoding="utf-8")
         history = (ROOT / "serverless_web" / "history.js").read_text(encoding="utf-8")
         history_page = (ROOT / "serverless_web" / "history.html").read_text(encoding="utf-8")
 
         self.assertIn('if key.endswith(".svg"):\n        return (0, key)', handler)
         self.assertIn('if key.endswith(".lbrn2"):\n        return (1, key)', handler)
-        self.assertEqual(handler.count("ordered_output_descriptors(task_id, source_name,"), 3)
-        self.assertIn('class="staging-action-button output-download-button"', rasterizer)
-        self.assertIn('const label=`Download ${outputBasename(output)}`', rasterizer)
-        self.assertIn("renderRasterOutputs(job.outputs)", rasterizer)
+        functions = {
+            node.name: node for node in ast.parse(handler).body
+            if isinstance(node, ast.FunctionDef)
+        }
+        for endpoint in ("get_job", "account_job", "admin_job"):
+            with self.subTest(endpoint=endpoint):
+                self.assertTrue(any(
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "ordered_output_descriptors"
+                    for node in ast.walk(functions[endpoint])
+                ), f"{endpoint} must use shared download ordering")
+        self.assertIn('class="staging-action-button output-download-button"', output_rendering)
+        self.assertIn('const label = `Download ${outputBasename(output)}`', output_rendering)
+        self.assertIn("name.endsWith('.svg') ? 0 : name.endsWith('.lbrn2') ? 1 : 2", output_rendering)
+        self.assertIn("renderOutputs(job.outputs)", jobs)
         self.assertIn('name.endsWith(".svg")?0:name.endsWith(".lbrn2")?1:2', history)
-        self.assertIn('const label=`Download ${outputBasename(output)}`', history)
+        self.assertIn('const name=outputBasename(output),label=`Download ${name}`', history)
         self.assertIn('class="staging-action-button"', history)
         self.assertIn(".job-primary-downloads a{display:flex!important", history_page)
         shared_styles = (ROOT / "serverless_web" / "staging-pages.css").read_text(encoding="utf-8")
         self.assertIn(".staging-action-button{border:2px solid #9ba89f!important", shared_styles)
         self.assertIn("body.light-machine .staging-action-button{color:#171815!important", shared_styles)
-        self.assertIn("width:100%;height:60px", rasterizer)
+        self.assertIn("width:100%;height:60px", rasterizer_page)
         self.assertIn("width:100%;height:60px", history_page)
 
     def test_holographic_calibration_downloads_are_svg_first_filename_buttons(self):
@@ -481,7 +586,8 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
     def test_holographic_lab_finishes_by_linking_saved_recipe_to_rasterizer(self):
         page = (ROOT / "serverless_web" / "holographic.html").read_text(encoding="utf-8")
         script = (ROOT / "serverless_web" / "holographic.js").read_text(encoding="utf-8")
-        rasterizer = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+        rasterizer = (ROOT / "serverless_web" / "rasterizer-v4.js").read_text(encoding="utf-8")
+        palette = (ROOT / "serverless_web" / "rasterizer" / "palette-resources-v1.js").read_text(encoding="utf-8")
 
         self.assertIn('id="runRecipeInRasterizer"', page)
         self.assertIn('Run Rasterizer with This Fauxlographic Palette', page)
@@ -490,9 +596,9 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
         self.assertNotIn('$("#artworkForm").onsubmit', script)
         self.assertIn('sessionStorage.setItem("last_holographic_recipe_id",saved.recipe_id)', script)
         self.assertIn('`/?recipe=${encodeURIComponent(recipeId)}`', script)
-        self.assertIn("const requestedRecipe=new URLSearchParams(location.search).get('recipe')", rasterizer)
-        self.assertIn("choice.value=requestedValue", rasterizer)
-        self.assertIn("recipeRasterEntries().forEach(item=>selectedPaletteHexes.add(item.selection_key))", rasterizer)
+        self.assertIn("const requestedRecipe = new URLSearchParams(location.search).get('recipe')", palette)
+        self.assertIn("choice.value = requestedValue", palette)
+        self.assertIn("recipeRasterEntries().forEach(item => selectedPaletteHexes.add(item.selection_key))", palette)
 
     def test_job_history_rows_have_live_status_tones(self):
         page = (ROOT / "serverless_web" / "history.html").read_text(encoding="utf-8")
@@ -545,7 +651,7 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
         self.assertIn('<strong>Job Duration:</strong> <span data-job-duration></span>', script)
         self.assertIn('setText("[data-job-duration]",formatDuration(job))', script)
         self.assertIn('active?" (in progress)":""', script)
-        self.assertIn('src="/history.js?v=9"', page)
+        self.assertRegex(page, r'<script type="module" src="/history\.js\?v=[0-9]+"></script>')
 
     def test_serverless_docs_rewrite_production_only_routes(self):
         builder = (ROOT / "dev_setup" / "build_serverless_docs.py").read_text(encoding="utf-8")
@@ -567,6 +673,9 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
 
     def test_rasterizer_material_name_immediately_follows_upload_control(self):
         page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+        script = (ROOT / "serverless_web" / "rasterizer-v4.js").read_text(encoding="utf-8")
+        palette = (ROOT / "serverless_web" / "rasterizer" / "palette-resources-v1.js").read_text(encoding="utf-8")
+        material_input = (ROOT / "serverless_web" / "rasterizer" / "material-input-v1.js").read_text(encoding="utf-8")
         upload_position = page.index('id="materialUpload"')
         material_position = page.index('id="materialNameField"')
         swatches_position = page.index("Raster palette swatches")
@@ -575,9 +684,10 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
         self.assertLess(material_position, swatches_position)
         self.assertNotIn("colorMatchingSection", page[upload_position:material_position])
         self.assertIn('<select id="materialName" required>', page)
-        self.assertIn("function setMaterialOptions(names,preferred='',placeholder='Choose a material')", page)
-        self.assertIn("new DOMParser().parseFromString(await file.text(),'application/xml')", page)
-        self.assertIn("setMaterialOptions(materials)", page)
+        self.assertIn("export function setMaterialOptions(names, preferred = '', placeholder = 'Choose a material')", palette)
+        self.assertIn("new DOMParser().parseFromString(await file.text(), 'application/xml')", material_input)
+        self.assertIn("options.setMaterialOptions(materials)", material_input)
+        self.assertIn("bindMaterialInputControls({", script)
 
     def test_cognito_managed_branding_is_reproducible(self):
         css = (ROOT / "ecs" / "cognito-staging-classic.css").read_text(encoding="utf-8")
@@ -601,6 +711,9 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
 
     def test_rasterizer_ui_selects_holographic_recipes_by_index(self):
         page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+        script = (ROOT / "serverless_web" / "rasterizer-v4.js").read_text(encoding="utf-8")
+        palette = (ROOT / "serverless_web" / "rasterizer" / "palette-resources-v1.js").read_text(encoding="utf-8")
+        submission = (ROOT / "serverless_web" / "rasterizer" / "submission-v1.js").read_text(encoding="utf-8")
         staging_css = (ROOT / "serverless_web" / "staging-pages.css").read_text(encoding="utf-8")
         self.assertIn("body.light-machine.staging-prototype button.color-square", page)
         self.assertIn("background:var(--swatch-color)!important", page)
@@ -619,17 +732,18 @@ class ServerlessHolographicPaletteRoutingTests(unittest.TestCase):
         self.assertIn("background:var(--depth-swatch-color)!important", staging_css)
         depth_js = (ROOT / "static" / "depthmap_generator.js").read_text(encoding="utf-8")
         self.assertIn('--depth-swatch-color", swatch.hex', depth_js)
-        self.assertIn("selection_key:String(index)", page)
-        self.assertIn("selected_holographic_recipe_indexes:selectedRecipeIndexes", page)
-        self.assertIn("imageStyleSection').classList.toggle('hidden',Boolean(selectedRecipe)", page)
-        self.assertNotIn("function nearestOfficialSwatch", page)
+        self.assertIn("selection_key: String(index)", palette)
+        self.assertIn("selected_holographic_recipe_indexes: selectedRecipeIndexes", submission)
+        self.assertIn("element('#imageStyleSection').classList.toggle('hidden', Boolean(selectedRecipe))", palette)
+        self.assertNotIn("function nearestOfficialSwatch", script)
 
     def test_saved_palette_unassigned_swatches_cannot_leak_into_jobs(self):
-        page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+        script = (ROOT / "serverless_web" / "rasterizer-v4.js").read_text(encoding="utf-8")
+        palette = (ROOT / "serverless_web" / "rasterizer" / "palette-resources-v1.js").read_text(encoding="utf-8")
         handler = (ROOT / "serverless_api" / "handler.py").read_text(encoding="utf-8")
-        self.assertIn("function explicitLibraryAssignments()", page)
-        self.assertIn("Unassigned in the selected Swatch Palette", page)
-        self.assertIn("explicitAssignments===null||Object.prototype.hasOwnProperty.call", page)
+        self.assertIn("export function explicitLibraryAssignments()", palette)
+        self.assertIn("Unassigned in the selected Swatch Palette", palette)
+        self.assertIn("explicitAssignments === null || Object.prototype.hasOwnProperty.call", palette)
         self.assertIn('runtime_item["saved_material_library_id"] = saved_library_id', handler)
         self.assertIn("The selected Swatch Palette no longer assigns", handler)
 

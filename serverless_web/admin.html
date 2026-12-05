@@ -1,18 +1,30 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="staging-shell-pending">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Administration · MOPA Laser Rasterizer</title>
-  <script>document.documentElement.classList.add('staging-shell-pending');setTimeout(()=>document.documentElement.classList.remove('staging-shell-pending'),3000)</script>
   <link rel="stylesheet" href="/machine_chrome.css?v=3">
   <link rel="stylesheet" href="/staging-shell.css?v=1">
-  <link rel="stylesheet" href="/staging-pages.css?v=1">
-  <link rel="stylesheet" href="/admin.css?v=1">
-  <script src="/staging-shell.js?v=3" defer></script>
+  <link rel="stylesheet" href="/staging-shell-v2.css">
+  <link rel="stylesheet" href="/staging-pages.css?v=2">
+  <link rel="stylesheet" href="/admin.css?v=5">
+  <script src="/staging-shell.js?v=4" defer></script>
 </head>
 <body>
   <h1>Administration</h1>
   <p>Private operational visibility for serverless processing.</p>
+  <section class="admin-panel admin-protected admin-release-panel" aria-labelledby="admin-release-title" hidden>
+    <div class="admin-heading">
+      <div><p class="admin-kicker">One-time production action</p><h2 id="admin-release-title">Release announcement</h2></div>
+      <strong id="releaseAnnouncementState" class="admin-count">&mdash;</strong>
+    </div>
+    <p id="releaseAnnouncementSubject">Loading the prepared announcement&hellip;</p>
+    <p id="releaseAnnouncementNotice" role="status">Checking announcement readiness&hellip;</p>
+    <div class="admin-tools admin-release-actions">
+      <button id="announceRelease" class="danger" type="button" disabled>Announce Release</button>
+    </div>
+    <p class="admin-release-footnote">This sends the approved email once to confirmed users who explicitly opted in. It cannot be sent from staging and will not run during deployment.</p>
+  </section>
   <section class="admin-panel admin-protected admin-service-panel" aria-labelledby="admin-service-title" hidden>
     <div class="admin-heading">
       <div><p class="admin-kicker">Monthly spend protection</p><h2 id="admin-service-title">Processing availability</h2></div>
@@ -24,6 +36,21 @@
       <button id="continueService" type="button">Continue / Re-enable Service</button>
     </div>
     <p>Pausing stops the queue trigger and blocks worker launches. Waiting jobs remain queued. A cost-related pause automatically expires on the first day of the next UTC billing cycle.</p>
+  </section>
+  <section class="admin-panel admin-protected admin-transition-panel" aria-labelledby="admin-transitions-title" hidden>
+    <div class="admin-heading">
+      <div><p class="admin-kicker">AWS account · current UTC month</p><h2 id="admin-transitions-title">Step Functions transitions</h2></div>
+      <strong id="transitionCount" class="admin-count">—</strong>
+    </div>
+    <p id="transitionNotice" role="status">Loading the account-wide transition total once…</p>
+    <div class="admin-transition-meter" aria-hidden="true"><span id="transitionMeterFill"></span></div>
+    <dl class="admin-transition-stats">
+      <div><dt>Free allowance used</dt><dd id="transitionPercent">—</dd></div>
+      <div><dt>Free transitions remaining</dt><dd id="transitionRemaining">—</dd></div>
+      <div><dt>Projected month total</dt><dd id="transitionProjection">—</dd></div>
+      <div><dt>Estimated charge so far</dt><dd id="transitionCharge">—</dd></div>
+    </dl>
+    <p class="admin-transition-footnote">This is a single on-demand read of the existing account metric when this page opens. It does not poll, store snapshots, or create a custom metric.</p>
   </section>
   <section class="admin-panel admin-protected admin-jobs-panel" aria-labelledby="admin-jobs-title" hidden>
     <div class="admin-heading">
@@ -44,6 +71,20 @@
     </div>
     <div id="adminUsers" class="admin-users"><p>Loading the user directory…</p></div>
   </section>
-  <script type="module" src="/admin.js?v=3"></script>
+  <section class="admin-panel admin-protected admin-object-counts-panel" aria-labelledby="admin-object-counts-title" hidden>
+    <div class="admin-heading">
+      <div><p class="admin-kicker">This application environment</p><h2 id="admin-object-counts-title">Persistent user objects</h2></div>
+      <strong id="savedObjectTotal" class="admin-count">&mdash;</strong>
+    </div>
+    <p id="objectCountNotice" role="status">Counting saved objects across all users&hellip;</p>
+    <dl id="adminObjectCounts" class="admin-object-counts"></dl>
+    <div class="admin-object-owner-heading">
+      <h3>Users with saved objects</h3>
+      <strong id="objectOwnerCount" class="admin-count">&mdash;</strong>
+    </div>
+    <div id="adminObjectOwners" class="admin-object-owners"><p>Loading saved object ownership&hellip;</p></div>
+    <p class="admin-object-counts-footnote">Each saved palette or calibration set counts once; backing files and temporary job data are not included.</p>
+  </section>
+  <script type="module" src="/admin.js?v=8"></script>
 </body>
 </html>

@@ -93,6 +93,10 @@ def start_task():
     user_data["pixel_square_mm"] = str(pixel_square_mm)
     user_data["new_width"] = str(normalize_dimension(user_data.get("new_width")))
     user_data["new_height"] = str(normalize_dimension(user_data.get("new_height")))
+    white_is = str(user_data.get("white_is") or "engraved").strip().lower()
+    if white_is not in {"engraved", "unengraved"}:
+        return jsonify({"status": "error", "message": "Choose whether White is Engraved with White or Unengraved"}), 400
+    user_data["white_is"] = white_is
     history_session = private_history_session(
         valid_history_session(request.cookies.get("mopa_history_session"))
         or valid_history_session(user_data.get("history_session"))
@@ -156,6 +160,8 @@ def start_task():
             saved_library = get_user_material_library(user_id, saved_library_id)
             if not saved_library:
                 return jsonify({"status": "error", "message": "That saved Material Library is no longer available."}), 404
+            if saved_library.get("library_intent") == "processing_palette":
+                return jsonify({"status": "error", "message": "Processing Palettes are for Depthmap tools and cannot be used as Rasterizer color input."}), 400
             material_filename = secure_filename(
                 saved_library.get("original_name") or saved_library.get("name") or "library.clb"
             )
@@ -289,6 +295,7 @@ def start_task():
         "pixel_size_mm": user_data.get("pixel_square_mm", "1"),
         "processing_width_px": user_data["new_width"],
         "processing_height_px": user_data["new_height"],
+        "white_is": white_is,
         "colors": [color.strip() for color in user_data.get("colors", "").split(",") if color.strip()],
         "selected_color_hexes": [
             color_hex for color_hex, color_name in color_name_overrides.items()

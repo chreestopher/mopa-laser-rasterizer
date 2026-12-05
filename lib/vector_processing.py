@@ -2,6 +2,10 @@ import sys
 import os
 import importlib.util
 import json
+import copy
+import shutil
+import tempfile
+import zipfile
 from PIL import Image
 import colorsys
 import math
@@ -13,8 +17,8 @@ import potrace
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from shapely.geometry import Polygon, box, Point, MultiPoint, LineString, GeometryCollection
-from shapely.ops import unary_union, voronoi_diagram, transform
-from shapely.affinity import scale, affine_transform
+from shapely.ops import split, unary_union, voronoi_diagram, transform
+from shapely.affinity import scale, affine_transform, translate
 from shapely.validation import make_valid
 from svgelements import SVG, Path, Polygon as SVGPolygon
 from datetime import datetime
@@ -27,6 +31,7 @@ from abstract_filters import (
 )
 from abstract_filters.common import number as _number
 import geometry_styles
+from heat_reduction import normalize_heat_reduction, distribute_layers
 
 
 SOURCE_BLACK_PROGRESS_BATCHES = 6
@@ -39,6 +44,130 @@ LARGE_LIGHTBURN_PROJECT_WARNING = (
     "you press Frame, Send, or Start. Please be patient; LightBurn will typically "
     "become usable again after it finishes its calculations."
 )
+
+PANEL_TILE_ORDERS = {"row_major", "column_major", "serpentine"}
+
+
+def normalize_panel_tiling(value):
+    """Validate and normalize the optional post-geometry panel layout."""
+    if not value:
+        return {"enabled": False}
+    if not isinstance(value, dict):
+        raise ValueError("Panel Tiling settings could not be read. Turn Panel Tiling off and on, then configure it again.")
+    def enabled_value(raw, default=False):
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return raw == 1
+        if isinstance(raw, str):
+            return raw.strip().lower() in {"true", "1", "yes", "on"}
+        return default
+
+    enabled = enabled_value(value.get("enabled"))
+    if not enabled:
+        return {"enabled": False}
+
+    def number(name, minimum, maximum, default, legacy_name=None):
+        try:
+            raw = value.get(name, value.get(legacy_name, default) if legacy_name else default)
+            result = float(raw)
+        except (TypeError, ValueError):
+            result = math.nan
+        if not math.isfinite(result) or not minimum <= result <= maximum:
+            label = name.replace("_", " ").capitalize()
+            raise ValueError(f"Panel Tiling {label} must be between {minimum:g} and {maximum:g} mm.")
+        return result
+
+    def count(name, default):
+        raw = value.get(name, default)
+        if isinstance(raw, bool):
+            raise ValueError(f"Panel Tiling {name} must be a whole number from 1 to 20.")
+        try:
+            result = int(raw)
+        except (TypeError, ValueError):
+            result = 0
+        if str(raw).strip() not in {str(result), f"{result}.0"} or not 1 <= result <= 20:
+            raise ValueError(f"Panel Tiling {name} must be a whole number from 1 to 20.")
+        return result
+
+    tile_width_mm = number("tile_width_mm", 1, 3000, 100)
+    tile_height_mm = number("tile_height_mm", 1, 3000, 100)
+    workbed_width_mm = number("workbed_width_mm", 1, 3000, 350, "origin_x_mm")
+    workbed_height_mm = number("workbed_height_mm", 1, 3000, 350, "origin_y_mm")
+    if tile_width_mm > workbed_width_mm or tile_height_mm > workbed_height_mm:
+        raise ValueError("Panel Tiling tile dimensions must fit inside the described workbed.")
+    edge_inset_mm = number("edge_inset_mm", 0, 100, 0)
+    if edge_inset_mm * 2 >= min(tile_width_mm, tile_height_mm):
+        raise ValueError("Panel Tiling edge inset must leave a positive engravable area inside every tile.")
+    columns, rows = count("columns", 2), count("rows", 2)
+    if columns * rows > 100:
+        raise ValueError("Panel Tiling supports at most 100 tiles per job. Reduce the row or column count.")
+    order = str(value.get("order") or "row_major").strip().lower()
+    if order not in PANEL_TILE_ORDERS:
+        raise ValueError("Choose Row major, Column major, or Serpentine for Panel Tiling order.")
+    fit_mode = str(value.get("fit_mode") or "stretch").strip().lower()
+    if fit_mode not in {"stretch", "fit", "fill"}:
+        raise ValueError("Choose Stretch, Fit, or Fill for Panel Tiling image fitting.")
+    align_x = str(value.get("align_x") or "center").strip().lower()
+    align_y = str(value.get("align_y") or "center").strip().lower()
+    if align_x not in {"start", "center", "end"} or align_y not in {"start", "center", "end"}:
+        raise ValueError("Choose a valid horizontal and vertical Panel Tiling alignment.")
+    padding_mode = str(value.get("padding_mode") or "unengraved").strip().lower()
+    if padding_mode not in {"unengraved", "swatch"}:
+        raise ValueError("Choose Unengraved or Selected swatch for Panel Tiling extra space.")
+    if fit_mode != "fit":
+        padding_mode = "unengraved"
+    border_mode = str(value.get("border_mode") or "none").strip().lower()
+    if border_mode not in {"none", "assembly", "panel"}:
+        raise ValueError("Choose no border, an assembled-design border, or per-panel borders.")
+    border_width_mm = number("border_width_mm", 0, 100, 0)
+    if border_mode != "none" and (border_width_mm <= 0 or border_width_mm * 2 >= min(tile_width_mm, tile_height_mm)):
+        raise ValueError("Panel Tiling border width must be positive and leave visible space inside every tile.")
+    def color_hex(name):
+        result = str(value.get(name) or "").strip().upper()
+        if result and (len(result) != 7 or result[0] != "#" or any(character not in "0123456789ABCDEF" for character in result[1:])):
+            raise ValueError(f"Panel Tiling {name.replace('_', ' ')} must be a six-digit color.")
+        return result
+    padding_swatch_hex = color_hex("padding_swatch_hex")
+    border_swatch_hex = color_hex("border_swatch_hex")
+    if fit_mode != "fit":
+        padding_swatch_hex = ""
+    if padding_mode == "swatch" and not padding_swatch_hex:
+        raise ValueError("Choose an enabled swatch for Panel Tiling extra space.")
+    if border_mode != "none" and not border_swatch_hex:
+        raise ValueError("Choose an enabled swatch for the Panel Tiling border.")
+    return {
+        "enabled": True,
+        "tile_width_mm": tile_width_mm,
+        "tile_height_mm": tile_height_mm,
+        "columns": columns,
+        "rows": rows,
+        "gap_x_mm": number("gap_x_mm", 0, 1000, 0),
+        "gap_y_mm": number("gap_y_mm", 0, 1000, 0),
+        "edge_inset_mm": edge_inset_mm,
+        "workbed_width_mm": workbed_width_mm,
+        "workbed_height_mm": workbed_height_mm,
+        "order": order,
+        "include_tile_ids": enabled_value(value.get("include_tile_ids"), default=True),
+        "fit_mode": fit_mode,
+        "align_x": align_x,
+        "align_y": align_y,
+        "padding_mode": padding_mode,
+        "padding_swatch_hex": padding_swatch_hex,
+        "border_mode": border_mode,
+        "border_swatch_hex": border_swatch_hex,
+        "border_width_mm": border_width_mm,
+    }
+
+
+def panel_tiling_dimensions(settings):
+    """Return the assembled artwork span, including intentional gaps."""
+    return (
+        settings["columns"] * settings["tile_width_mm"]
+        + (settings["columns"] - 1) * settings["gap_x_mm"],
+        settings["rows"] * settings["tile_height_mm"]
+        + (settings["rows"] - 1) * settings["gap_y_mm"],
+    )
 
 # from vector_processing import raster_to_puzzle_and_lightburn
 
@@ -125,6 +254,11 @@ def _summarize_project_geometry(value):
                 "width": item.get("width"),
                 "height": item.get("height"),
                 "uploaded": bool(item.get("data")),
+            }
+        elif key in {"custom_glyph_svg", "custom_cell_svg"} and isinstance(item, dict):
+            summarized[key] = {
+                "name": item.get("name"),
+                "uploaded": bool(item.get("svg")),
             }
         elif isinstance(item, dict):
             summarized[key] = _summarize_project_geometry(item)
@@ -258,6 +392,13 @@ def resize_to_specific_height_or_width( image, width=0, height=0 ):
         new_width = int(float(image.size[0]) * float(height_percent))
         printLogMessage("resizing image to width: " + str(new_width) + " height: "+ str(height))
         resized_img = image.resize((int(new_width),int(height) ), Image.Resampling.LANCZOS)
+    elif (width != 0 and height != 0):
+        # Panel Tiling derives both dimensions from the complete assembled
+        # panel layout.  The former helper silently left the source at its
+        # original size in this case, so the tile exporter clipped only the
+        # upper-left portion of larger source images.
+        printLogMessage("resizing image to width: " + str(width) + " height: " + str(height))
+        resized_img = image.resize((int(width), int(height)), Image.Resampling.LANCZOS)
     else:
         return image
     return resized_img
@@ -333,6 +474,19 @@ def load_resized_artwork_alpha_mask(raster_image_path, output_size):
     with Image.open(raster_image_path) as source:
         alpha = np.asarray(source.convert("RGBA").getchannel("A"), dtype=np.uint8)
     mask_image = Image.fromarray((alpha > 0).astype(np.uint8) * 255)
+    resized_mask = mask_image.resize(output_size, Image.Resampling.NEAREST)
+    return np.asarray(resized_mask, dtype=np.uint8) == 255
+
+
+def load_resized_source_nonwhite_mask(raster_image_path, output_size):
+    """Return source pixels that are not exactly opaque white at processing size."""
+    with Image.open(raster_image_path) as source:
+        rgba = np.asarray(source.convert("RGBA"), dtype=np.uint8)
+    nonwhite = (
+        (rgba[:, :, 3] > 0)
+        & np.any(rgba[:, :, :3] != 255, axis=2)
+    )
+    mask_image = Image.fromarray(nonwhite.astype(np.uint8) * 255)
     resized_mask = mask_image.resize(output_size, Image.Resampling.NEAREST)
     return np.asarray(resized_mask, dtype=np.uint8) == 255
 
@@ -2535,6 +2689,70 @@ def add_geometry_to_svg(
 # LIGHTBURN
 # ============================================================================
 
+def _lightburn_hole_free_polygons(polygon):
+    """Split a polygon-with-holes into equivalent polygons without interiors.
+
+    LightBurn stores each ``Path`` as an independently fillable object. Writing
+    a Shapely interior ring as a second Path can therefore turn the intended
+    hole back into filled geometry. Opening each interior ring with a straight
+    cut produces adjacent, ordinary polygons whose union is the original
+    polygon and whose individual objects never cover the hole.
+    """
+    if polygon.is_empty:
+        return []
+    if not polygon.interiors:
+        return [polygon]
+
+    pending = [polygon]
+    finished = []
+    while pending:
+        candidate = pending.pop()
+        if candidate.is_empty:
+            continue
+        if not candidate.interiors:
+            finished.append(candidate)
+            continue
+
+        hole = Polygon(candidate.interiors[0])
+        hole_point = hole.representative_point()
+        min_x, min_y, max_x, max_y = candidate.bounds
+        margin = max(max_x - min_x, max_y - min_y, 1.0) + 1.0
+        cutters = (
+            LineString([
+                (min_x - margin, hole_point.y),
+                (max_x + margin, hole_point.y),
+            ]),
+            LineString([
+                (hole_point.x, min_y - margin),
+                (hole_point.x, max_y + margin),
+            ]),
+        )
+
+        original_hole_count = len(candidate.interiors)
+        split_parts = None
+        for cutter in cutters:
+            result = split(candidate, cutter)
+            parts = [
+                item for item in result.geoms
+                if item.geom_type == "Polygon" and not item.is_empty and item.area > 0
+            ]
+            if (
+                len(parts) > 1
+                and sum(len(item.interiors) for item in parts) < original_hole_count
+            ):
+                split_parts = parts
+                break
+
+        if split_parts is None:
+            raise ValueError(
+                "LightBurn export could not safely divide geometry around an "
+                "interior opening. Try reducing smoothing or changing the "
+                "geometry settings."
+            )
+        pending.extend(split_parts)
+
+    return finished
+
 def push_geometry_to_lightburn(
     geometry,
     color_hex,
@@ -2560,65 +2778,34 @@ def push_geometry_to_lightburn(
     layer_id = override_layer_id if override_layer_id is not None else layer_meta[1]
 
     if geometry.geom_type == "Polygon":
-
-        # --------------------------------------------------------------------
-        # Exterior boundary
-        # --------------------------------------------------------------------
-
-        exterior_coords = [
-            [
-                round(x, 3),
-                round(y, 3)
+        for polygon in _lightburn_hole_free_polygons(geometry):
+            exterior_coords = [
+                [round(x, 3), round(y, 3)]
+                for x, y in polygon.exterior.coords
             ]
-            for x, y
-            in geometry.exterior.coords
-        ]
-
-        if exterior_coords:
-
-            lb_shape = (
-                lightburn.Path(
-                    exterior_coords
-                )
-                .layer(layer_id)
-            )
-
-            lb_project_instance.add(
-                lb_shape
-            )
-
-        # --------------------------------------------------------------------
-        # Interior holes
-        # --------------------------------------------------------------------
-
-        for interior in geometry.interiors:
-
-            interior_coords = [
-                [
-                    round(x, 3),
-                    round(y, 3)
-                ]
-                for x, y
-                in interior.coords
-            ]
-
-            if interior_coords:
-
-                lb_hole = (
-                    lightburn.Path(
-                        interior_coords
-                    )
-                    .layer(layer_id)
-                )
-
+            if exterior_coords:
                 lb_project_instance.add(
-                    lb_hole
+                    lightburn.Path(exterior_coords).layer(layer_id)
                 )
 
     elif geometry.geom_type == "LineString":
+        use_open_paths = str(
+            os.environ.get("RASTER_LIGHTBURN_OPEN_PATHS", "false")
+        ).strip().lower() in ("1", "true", "yes", "on")
         coordinates = [[round(x, 3), round(y, 3)] for x, y in geometry.coords]
+        if use_open_paths:
+            coordinates = [
+                coordinate
+                for index, coordinate in enumerate(coordinates)
+                if index == 0 or coordinate != coordinates[index - 1]
+            ]
         if len(coordinates) >= 2:
-            lb_project_instance.add(lightburn.Path(coordinates).layer(layer_id))
+            lb_project_instance.add(
+                lightburn.Path(
+                    coordinates,
+                    closed=not use_open_paths or bool(geometry.is_ring),
+                ).layer(layer_id)
+            )
 
     elif geometry.geom_type in (
         "MultiPolygon",
@@ -2891,6 +3078,260 @@ def save_vector_output(
         ".svg file and .lbrn2 file export complete."
     )
 
+
+def _empty_lightburn_copy(project):
+    """Copy configured cut layers without carrying geometry between tiles."""
+    result = copy.deepcopy(project)
+    result.top = {"objects": [], "children": [], "parent": None}
+    result.current = result.top
+    result.objects = result.top["objects"]
+    return result
+
+
+def export_heat_projects(layers, colors, black_hex, template, root, path, note, settings, export_lightburn):
+    """Write aligned cooling jobs alongside a manifest in the caller's folder."""
+    count = settings["projects"]
+    # Some specialized palettes append carrier settings above native C00-C29.
+    # Move those active settings into unused native colors to reserve T1.
+    colors = dict(colors)
+    template = _empty_lightburn_copy(template)
+    active_indexes = {colors[color][1] for color, geometry in layers.items() if not geometry.is_empty}
+    available = iter(index for index in range(30) if index not in active_indexes)
+    remap = {}
+    for index in sorted(active_indexes):
+        if index >= 30:
+            replacement = next(available, None)
+            if replacement is None:
+                raise ValueError("Heat Reduction needs a free alignment Tool layer. Reduce the number of engraving swatches to 30 or fewer.")
+            remap[index] = replacement
+    template._layers = [layer for layer in template._layers if layer.index in active_indexes]
+    for layer in template._layers:
+        layer.index = remap.get(layer.index, layer.index)
+    for color, metadata in colors.items():
+        colors[color] = (metadata[0], remap.get(metadata[1], metadata[1]), *metadata[2:])
+    x, y, width, height = map(float, root.get("viewBox").split())
+    right, bottom = x + width, y + height
+    for geometry in layers.values():
+        if not geometry.is_empty:
+            left, top, geometry_right, geometry_bottom = geometry.bounds
+            x, y = min(x, left), min(y, top)
+            right, bottom = max(right, geometry_right), max(bottom, geometry_bottom)
+    width, height = right - x, bottom - y
+    # Include any geometry that an abstract preset extends beyond the canvas,
+    # so every job still has exactly the same positioning bounds.
+    root = _tile_svg_root(width, height, x, y)
+    files = []
+    for index, job_layers in enumerate(distribute_layers(layers, count, settings.get("_interleaved_colors", ())), 1):
+        project = _empty_lightburn_copy(template)
+        job_root = copy.deepcopy(root)
+        export_processed_layers(
+            job_layers, colors, black_hex, 1.0, job_root, project,
+            export_lightburn=export_lightburn,
+        )
+        if export_lightburn:
+            project.add_layer(lightburn.ToolLayer())
+            project.add(lightburn.Square(width, height, x=x + width / 2, y=y + height / 2).layer(30))
+        job_path = f"{path}-heat-{index:02d}-of-{count:02d}.svg"
+        job_note = (
+            f"Heat Reduction project {index} of {count}. Run each project once, in order. "
+            "Keep the material in position and allow cooling between jobs. "
+            "The identical T1 alignment perimeter does not engrave. Use the same "
+            f"origin and positioning mode for every project.\n\n{note}"
+        )
+        save_vector_output(job_root, job_path, project, export_lightburn, job_note)
+        files.append({
+            "sequence": index,
+            "svg": os.path.basename(job_path),
+            "lightburn": os.path.basename(job_path) + ".lbrn2" if export_lightburn else None,
+        })
+    return {"projects": files, "alignment_bounds_mm": [x, y, width, height]}
+
+
+def _ordered_panel_tiles(settings):
+    positions = []
+    rows, columns = settings["rows"], settings["columns"]
+    if settings["order"] == "column_major":
+        positions = [(row, column) for column in range(columns) for row in range(rows)]
+    else:
+        for row in range(rows):
+            row_columns = list(range(columns))
+            if settings["order"] == "serpentine" and row % 2:
+                row_columns.reverse()
+            positions.extend((row, column) for column in row_columns)
+    return positions
+
+
+def _tile_svg_root(width_mm, height_mm, origin_x_mm, origin_y_mm):
+    root = ET.Element("svg", xmlns="http://www.w3.org/2000/svg", version="1.1")
+    root.set(
+        "viewBox",
+        " ".join(format(value, ".12g") for value in (
+            origin_x_mm, origin_y_mm, width_mm, height_mm,
+        )),
+    )
+    root.set("width", f"{format(width_mm, '.12g')}mm")
+    root.set("height", f"{format(height_mm, '.12g')}mm")
+    return root
+
+
+def _write_panel_assembly_map(path, settings):
+    width_mm, height_mm = panel_tiling_dimensions(settings)
+    root = ET.Element(
+        "svg", xmlns="http://www.w3.org/2000/svg", version="1.1",
+        viewBox=f"0 0 {width_mm:g} {height_mm:g}",
+        width=f"{width_mm:g}mm", height=f"{height_mm:g}mm",
+    )
+    style = ET.SubElement(root, "style")
+    style.text = (
+        ".blank{fill:#f4f1e8;stroke:#202830;stroke-width:.35}"
+        ".safe{fill:none;stroke:#2d8a57;stroke-width:.25;stroke-dasharray:1.5 1}"
+        ".id{font:700 4px sans-serif;fill:#202830;text-anchor:middle;dominant-baseline:middle}"
+    )
+    order_lookup = {
+        position: index for index, position in enumerate(_ordered_panel_tiles(settings), 1)
+    }
+    for row in range(settings["rows"]):
+        for column in range(settings["columns"]):
+            x = column * (settings["tile_width_mm"] + settings["gap_x_mm"])
+            y = row * (settings["tile_height_mm"] + settings["gap_y_mm"])
+            ET.SubElement(root, "rect", {
+                "class": "blank", "x": f"{x:g}", "y": f"{y:g}",
+                "width": f"{settings['tile_width_mm']:g}",
+                "height": f"{settings['tile_height_mm']:g}",
+            })
+            inset = settings["edge_inset_mm"]
+            if inset:
+                ET.SubElement(root, "rect", {
+                    "class": "safe", "x": f"{x + inset:g}", "y": f"{y + inset:g}",
+                    "width": f"{settings['tile_width_mm'] - inset * 2:g}",
+                    "height": f"{settings['tile_height_mm'] - inset * 2:g}",
+                })
+            if settings["include_tile_ids"]:
+                label = ET.SubElement(root, "text", {
+                    "class": "id",
+                    "x": f"{x + settings['tile_width_mm'] / 2:g}",
+                    "y": f"{y + settings['tile_height_mm'] / 2:g}",
+                })
+                label.text = f"T{order_lookup[(row, column)]:02d} · R{row + 1} C{column + 1}"
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+
+
+def export_panel_tiles(
+    processed_layers,
+    target_colors,
+    black_hex,
+    scale_factor,
+    output_svg_path,
+    lb_project_template,
+    lightburn_note,
+    settings,
+    black_lightburn_geometry=None,
+    export_lightburn=True,
+    heat_reduction=None,
+):
+    """Clip completed global geometry into repeatably positioned panel files."""
+    temp_dir = tempfile.mkdtemp(prefix="panel-tiles-", dir=os.path.dirname(output_svg_path) or None)
+    base_path = output_svg_path[:-len(".vector.svg")] if output_svg_path.endswith(".vector.svg") else output_svg_path
+    archive_path = f"{base_path}.panel-tiles.zip"
+    assembly_path = f"{base_path}.panel-assembly.svg"
+    manifest = {
+        "format": "mopa-rasterizer-panel-tiles-v1",
+        "layout": settings,
+        "assembled_size_mm": dict(zip(("width", "height"), panel_tiling_dimensions(settings))),
+        "tiles": [],
+    }
+    scaled_layers = {
+        color: scale(geometry, xfact=scale_factor, yfact=scale_factor, origin=(0, 0))
+        if scale_factor != 1.0 else geometry
+        for color, geometry in processed_layers.items()
+    }
+    scaled_black = black_lightburn_geometry
+    if scaled_black is not None and scale_factor != 1.0:
+        scaled_black = scale(scaled_black, xfact=scale_factor, yfact=scale_factor, origin=(0, 0))
+    workbed_center_x = settings["workbed_width_mm"] / 2
+    workbed_center_y = settings["workbed_height_mm"] / 2
+    workbed_x = workbed_center_x - settings["tile_width_mm"] / 2
+    workbed_y = workbed_center_y - settings["tile_height_mm"] / 2
+    try:
+        printLogMessage(
+            f"Panel Tiling: exporting {settings['rows'] * settings['columns']} tiles from finalized global geometry."
+        )
+        for sequence, (row, column) in enumerate(_ordered_panel_tiles(settings), 1):
+            source_x = column * (settings["tile_width_mm"] + settings["gap_x_mm"])
+            source_y = row * (settings["tile_height_mm"] + settings["gap_y_mm"])
+            inset = settings["edge_inset_mm"]
+            clip = box(
+                source_x + inset,
+                source_y + inset,
+                source_x + settings["tile_width_mm"] - inset,
+                source_y + settings["tile_height_mm"] - inset,
+            )
+            dx = workbed_x - source_x
+            dy = workbed_y - source_y
+            tile_layers = {
+                color: translate(geometry.intersection(clip), xoff=dx, yoff=dy)
+                for color, geometry in scaled_layers.items()
+            }
+            tile_black = None
+            if scaled_black is not None:
+                tile_black = translate(scaled_black.intersection(clip), xoff=dx, yoff=dy)
+            stem = f"tile-{sequence:02d}-r{row + 1:02d}-c{column + 1:02d}"
+            svg_path = os.path.join(temp_dir, f"{stem}.svg")
+            root = _tile_svg_root(
+                settings["tile_width_mm"], settings["tile_height_mm"],
+                workbed_x, workbed_y,
+            )
+            if heat_reduction and heat_reduction.get("enabled"):
+                heat = export_heat_projects(
+                    tile_layers, target_colors, black_hex, lb_project_template, root,
+                    os.path.join(temp_dir, stem), lightburn_note, heat_reduction, export_lightburn,
+                )
+                manifest["tiles"].append({
+                    "sequence": sequence, "row": row + 1, "column": column + 1,
+                    "source_origin_mm": {"x": source_x, "y": source_y},
+                    "workbed_center_mm": {"x": workbed_center_x, "y": workbed_center_y},
+                    "workbed_origin_mm": {"x": workbed_x, "y": workbed_y},
+                    "heat_reduction": heat,
+                })
+                continue
+            project = _empty_lightburn_copy(lb_project_template)
+            export_processed_layers(
+                processed_layers=tile_layers,
+                target_colors=target_colors,
+                black_hex=black_hex,
+                scale_factor=1.0,
+                root=root,
+                lb_project_instance=project,
+                punch_through_black=tile_black is not None,
+                black_lightburn_geometry=tile_black,
+                export_lightburn=export_lightburn,
+            )
+            tile_note = (
+                f"Panel tile {sequence} of {settings['rows'] * settings['columns']} "
+                f"(row {row + 1}, column {column + 1})\n\n{lightburn_note}"
+            )
+            save_vector_output(root, svg_path, project, export_lightburn, tile_note)
+            manifest["tiles"].append({
+                "sequence": sequence, "row": row + 1, "column": column + 1,
+                "source_origin_mm": {"x": source_x, "y": source_y},
+                "workbed_center_mm": {"x": workbed_center_x, "y": workbed_center_y},
+                "workbed_origin_mm": {"x": workbed_x, "y": workbed_y},
+                "svg": os.path.basename(svg_path),
+                "lightburn": os.path.basename(svg_path) + ".lbrn2" if export_lightburn else None,
+            })
+        manifest_path = os.path.join(temp_dir, "panel-manifest.json")
+        with open(manifest_path, "w", encoding="utf-8") as output:
+            json.dump(manifest, output, indent=2)
+        _write_panel_assembly_map(os.path.join(temp_dir, "panel-assembly.svg"), settings)
+        _write_panel_assembly_map(assembly_path, settings)
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name in sorted(os.listdir(temp_dir)):
+                archive.write(os.path.join(temp_dir, name), arcname=name)
+        printLogMessage(f"Panel Tiling complete: wrote {archive_path} and {assembly_path}.")
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+    return archive_path, assembly_path
+
 # ============================================================================
 # MAIN DROP-IN REPLACEMENT
 # ============================================================================
@@ -2919,6 +3360,9 @@ def raster_to_puzzle_and_lightburn(
     geometry_style="vectors",
     geometry_style_parameters=None,
     crop_shape="",
+    white_is="engraved",
+    panel_tiling=None,
+    heat_reduction=None,
 ):
     """
     Parses a raster image, applies a structural vector scale_factor,
@@ -2942,6 +3386,9 @@ def raster_to_puzzle_and_lightburn(
         - LightBurn export
     """
 
+    panel_tiling = normalize_panel_tiling(panel_tiling)
+    heat_reduction = normalize_heat_reduction(heat_reduction)
+
     # Quantization uses the real LightBurn layers that survived both palette
     # filtering and exact Material Library matching. Black-and-white photos
     # are the sole exception and deliberately reduce the source raster to two.
@@ -2949,14 +3396,16 @@ def raster_to_puzzle_and_lightburn(
 
     # Keep this at the beginning of the pipeline so the console records the
     # effective values used by the job before raster processing begins.
-    log_job_settings(
-        **(job_settings or {}),
-        input_raster_path=raster_image_path,
-        output_svg_path=output_svg_path,
-        requested_dimensions={"width": new_width, "height": new_height},
-        scale_factor_mm=scale_factor,
-        ignore_background_hex=ignore_background_hex,
-        vector_settings={
+    effective_job_settings = dict(job_settings or {})
+    effective_job_settings.update({
+        "input_raster_path": raster_image_path,
+        "output_svg_path": output_svg_path,
+        "requested_dimensions": {"width": new_width, "height": new_height},
+        "scale_factor_mm": scale_factor,
+        "ignore_background_hex": ignore_background_hex,
+        "white_is": str(white_is or "engraved").strip().lower(),
+        "panel_tiling": panel_tiling,
+        "vector_settings": {
             "quantize_colors": quantize_colors,
             "quantize_color_source": (
                 "bw_dither_preset" if image_preset == "bw_dither_photograph"
@@ -2966,13 +3415,14 @@ def raster_to_puzzle_and_lightburn(
             "simplification_factor": simplification_factor,
             "smoothing_radius": smoothing_radius,
         },
-        abstract_filter=abstract_filter,
-        abstract_filter_parameters=filter_parameters or {},
-        lightburn_layers={
+        "abstract_filter": abstract_filter,
+        "abstract_filter_parameters": filter_parameters or {},
+        "lightburn_layers": {
             color_hex: {"layer_id": metadata[1], "name": metadata[2]}
             for color_hex, metadata in TARGET_COLORS.items()
         },
-    )
+    })
+    log_job_settings(**effective_job_settings)
 
     # =========================================================================
     # 1. Normalize parameters
@@ -3033,11 +3483,7 @@ def raster_to_puzzle_and_lightburn(
         geometry_style == geometry_styles.ROUTED_STYLE
         and geometry_styles.KRASNOW_STYLE in routed_styles
     )
-    krasnow_mode = (
-        filter_name == "krasnow_grating"
-        or geometry_style == geometry_styles.KRASNOW_STYLE
-        or mixed_krasnow
-    )
+    krasnow_mode = geometry_style == geometry_styles.KRASNOW_STYLE or mixed_krasnow
     krasnow_parameters = (
         geometry_styles.parameters_for_style(
             geometry_style,
@@ -3047,11 +3493,11 @@ def raster_to_puzzle_and_lightburn(
         if geometry_style in {
             geometry_styles.KRASNOW_STYLE, geometry_styles.ROUTED_STYLE
         }
-        else filter_parameters
+        else {}
     )
     # Choose-by-Swatch always routes Black to ordinary vector geometry. Let
     # normal palette quantization decide which pixels Black owns in that mode;
-    # the dedicated Krasnow source-darkness mask would otherwise turn dark,
+    # the Krasnow source-darkness mask would otherwise turn dark,
     # chromatic artwork into Black before the swatch router sees it.
     mixed_vector_black = mixed_krasnow and black_layer_available
     krasnow_preserve_black = (
@@ -3108,18 +3554,36 @@ def raster_to_puzzle_and_lightburn(
 
     width, height = img.size
     crop_shape = str(crop_shape or "").strip().lower()
-    transparency_mask = None
+    white_is = str(white_is or "engraved").strip().lower()
+    if white_is not in {"engraved", "unengraved"}:
+        raise ValueError("Choose whether White is engraved or unengraved")
+    include_mask = None
     if crop_shape == "transparency":
-        transparency_mask = load_resized_artwork_alpha_mask(
+        include_mask = load_resized_artwork_alpha_mask(
             raster_image_path, img.size
         )
-        if not transparency_mask.any():
+        if not include_mask.any():
             raise ValueError(
                 "Crop Transparency requires at least one non-transparent pixel."
             )
-        crop_boundary = _mask_to_merged_geometry(transparency_mask)
+        crop_boundary = _mask_to_merged_geometry(include_mask)
     else:
         crop_boundary = artwork_crop_geometry(width, height, crop_shape)
+    if white_is == "unengraved":
+        nonwhite_mask = load_resized_source_nonwhite_mask(
+            raster_image_path, img.size
+        )
+        include_mask = (
+            nonwhite_mask if include_mask is None
+            else np.logical_and(include_mask, nonwhite_mask)
+        )
+        crop_boundary = crop_boundary.intersection(
+            _mask_to_merged_geometry(include_mask)
+        )
+        printLogMessage(
+            "White Is: Unengraved. Pure-white source pixels are excluded from "
+            "color matching and clipped from every output layer."
+        )
     if crop_shape:
         printLogMessage(
             f"Artwork crop active: preserving the applied {crop_shape} boundary "
@@ -3260,7 +3724,7 @@ def raster_to_puzzle_and_lightburn(
         ),
         transparent=transparent_mode,
         transparent_rgb_values=transparent_rgb_values,
-        include_mask=transparency_mask,
+        include_mask=include_mask,
         light_threshold=_number(
             filter_parameters.get(
                 "light_threshold",
@@ -3451,16 +3915,21 @@ def raster_to_puzzle_and_lightburn(
             "carrier; no Black canvas or punch-through added."
         )
 
-    if crop_shape:
+    if crop_shape or white_is == "unengraved":
         processed_layers = {
             color_hex: geometry.intersection(crop_boundary)
             for color_hex, geometry in processed_layers.items()
         }
         if black_lightburn_geometry is not None:
             black_lightburn_geometry = black_lightburn_geometry.intersection(crop_boundary)
-        printLogMessage(
-            f"Artwork crop: clipped every output layer to the {crop_shape} boundary."
-        )
+        if crop_shape:
+            printLogMessage(
+                f"Artwork crop: clipped every output layer to the {crop_shape} boundary."
+            )
+        if white_is == "unengraved":
+            printLogMessage(
+                "White Is: Unengraved clipped every output layer to non-white artwork pixels."
+            )
 
     # =========================================================================
     # 7. Create SVG document
@@ -3476,27 +3945,6 @@ def raster_to_puzzle_and_lightburn(
 
     # =========================================================================
     # 8. Export SVG + LightBurn
-    # =========================================================================
-
-    export_processed_layers(
-        processed_layers=processed_layers,
-        target_colors=TARGET_COLORS,
-        black_hex=black_hex,
-        scale_factor=scale_factor,
-        root=root,
-        lb_project_instance=lb_project_instance,
-        punch_through_black=(
-            black_layer_available
-            and not preserve_source_black
-            and not source_black_active
-            and not krasnow_grate_black
-        ),
-        black_lightburn_geometry=black_lightburn_geometry,
-        export_lightburn=export_lightburn,
-    )
-
-    # =========================================================================
-    # 9. Save output files
     # =========================================================================
 
     lightburn_note = build_rasterizer_project_note(
@@ -3516,14 +3964,82 @@ def raster_to_puzzle_and_lightburn(
         geometry_style=geometry_style,
         geometry_style_parameters=normalized_geometry_parameters,
     )
+    if heat_reduction.get("enabled"):
+        if mixed_krasnow:
+            carriers = geometry_styles.target_colors_for_style(
+                TARGET_COLORS, normalized_geometry_parameters, geometry_styles.KRASNOW_STYLE,
+            )
+        elif krasnow_mode or filter_name == "krasnow_grating":
+            carriers = TARGET_COLORS
+        else:
+            carriers = {}
+        heat_reduction["_interleaved_colors"] = [
+            color for color in carriers
+            if color != black_hex or krasnow_grate_black
+        ]
+    if panel_tiling.get("enabled"):
+        export_panel_tiles(
+            processed_layers=processed_layers,
+            target_colors=TARGET_COLORS,
+            black_hex=black_hex,
+            scale_factor=scale_factor,
+            output_svg_path=output_svg_path,
+            lb_project_template=lb_project_instance,
+            lightburn_note=lightburn_note,
+            settings=panel_tiling,
+            black_lightburn_geometry=black_lightburn_geometry,
+            export_lightburn=export_lightburn,
+            heat_reduction=heat_reduction,
+        )
+    elif heat_reduction.get("enabled"):
+        temp_dir = tempfile.mkdtemp(prefix="heat-reduction-", dir=os.path.dirname(output_svg_path) or None)
+        base = output_svg_path.removesuffix(".vector.svg")
+        try:
+            layers = {
+                color: scale(geometry, xfact=scale_factor, yfact=scale_factor, origin=(0, 0))
+                for color, geometry in processed_layers.items()
+            }
+            manifest = export_heat_projects(
+                layers, TARGET_COLORS, black_hex, lb_project_instance, root,
+                os.path.join(temp_dir, "artwork"), lightburn_note, heat_reduction, export_lightburn,
+            )
+            manifest["format"] = "mopa-rasterizer-heat-reduction-v1"
+            with open(os.path.join(temp_dir, "heat-manifest.json"), "w", encoding="utf-8") as output:
+                json.dump(manifest, output, indent=2)
+            with zipfile.ZipFile(f"{base}.heat-reduction.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+                for name in sorted(os.listdir(temp_dir)):
+                    archive.write(os.path.join(temp_dir, name), name)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+    else:
+        export_processed_layers(
+            processed_layers=processed_layers,
+            target_colors=TARGET_COLORS,
+            black_hex=black_hex,
+            scale_factor=scale_factor,
+            root=root,
+            lb_project_instance=lb_project_instance,
+            punch_through_black=(
+                black_layer_available
+                and not preserve_source_black
+                and not source_black_active
+                and not krasnow_grate_black
+            ),
+            black_lightburn_geometry=black_lightburn_geometry,
+            export_lightburn=export_lightburn,
+        )
 
-    save_vector_output(
-        root=root,
-        output_svg_path=output_svg_path,
-        lb_project_instance=lb_project_instance,
-        export_lightburn=export_lightburn,
-        lightburn_note=lightburn_note,
-    )
+        # =====================================================================
+        # 9. Save output files
+        # =====================================================================
+
+        save_vector_output(
+            root=root,
+            output_svg_path=output_svg_path,
+            lb_project_instance=lb_project_instance,
+            export_lightburn=export_lightburn,
+            lightburn_note=lightburn_note,
+        )
 
 
 

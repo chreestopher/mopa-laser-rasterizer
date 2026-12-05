@@ -33,6 +33,19 @@ def test_krasnow_uses_source_faithful_vector_defaults():
     }
 
 
+def test_krasnow_defaults_cover_the_full_gradient_and_angle_ranges():
+    krasnow = vector_processing.ABSTRACT_FILTER_MODULES["krasnow_grating"]
+
+    assert krasnow.DEFAULT_SETTINGS["gradient_top"] == 0
+    assert krasnow.DEFAULT_SETTINGS["gradient_bottom"] == 255
+    assert krasnow.DEFAULT_SETTINGS["angle_min"] == -180
+    assert krasnow.DEFAULT_SETTINGS["angle_max"] == 180
+    assert krasnow._fill_angle_controls({}, 1) == (0,)
+    assert krasnow._source_angle(0, 0, (0, 0, 1, 1), {}) == pytest.approx(
+        -180 + (127 / 255) * 360
+    )
+
+
 def test_krasnow_accepts_fauxlographic_and_classic_holographic_setting_names():
     class MaterialLibrary:
         def __init__(self, setting):
@@ -397,6 +410,55 @@ def test_krasnow_non_square_cell_generation_is_deterministic():
         ]
 
 
+def test_krasnow_tight_pack_is_deterministic_denser_and_nonoverlapping():
+    krasnow = vector_processing.ABSTRACT_FILTER_MODULES["krasnow_grating"]
+    bounds = (0, 0, 4, 4)
+    canvas = box(*bounds)
+    regular = krasnow._tessellated_cells(bounds, 1, "heart")
+    first = krasnow._tessellated_cells(bounds, 1, "heart", tight_pack=True)
+    second = krasnow._tessellated_cells(bounds, 1, "heart", tight_pack=True)
+
+    regular_area = unary_union(
+        [polygon.intersection(canvas) for _, polygon in regular]
+    ).area
+    packed = [polygon.intersection(canvas) for _, polygon in first]
+    packed_union = unary_union(packed)
+
+    assert [(key, polygon.wkb) for key, polygon in first] == [
+        (key, polygon.wkb) for key, polygon in second
+    ]
+    assert packed_union.area > regular_area
+    assert sum(polygon.area for polygon in packed) - packed_union.area < 1e-8
+
+
+@pytest.mark.parametrize("cell_shape", ["square", "triangle", "heart"])
+def test_krasnow_random_rotation_is_repeatable_seeded_and_nonoverlapping(
+    cell_shape,
+):
+    krasnow = vector_processing.ABSTRACT_FILTER_MODULES["krasnow_grating"]
+    bounds = (0, 0, 4, 4)
+    first = krasnow._tessellated_cells(
+        bounds, 1, cell_shape, random_rotation=True, seed=31,
+    )
+    repeated = krasnow._tessellated_cells(
+        bounds, 1, cell_shape, random_rotation=True, seed=31,
+    )
+    changed_seed = krasnow._tessellated_cells(
+        bounds, 1, cell_shape, random_rotation=True, seed=32,
+    )
+    polygons = [polygon for _, polygon in first]
+    merged = unary_union(polygons)
+
+    assert first
+    assert [(key, polygon.wkb) for key, polygon in first] == [
+        (key, polygon.wkb) for key, polygon in repeated
+    ]
+    assert [polygon.wkb for _, polygon in first] != [
+        polygon.wkb for _, polygon in changed_seed
+    ]
+    assert sum(polygon.area for polygon in polygons) - merged.area < 1e-8
+
+
 def test_krasnow_skull_cells_have_deliberate_external_and_internal_gaps():
     krasnow = vector_processing.ABSTRACT_FILTER_MODULES["krasnow_grating"]
     bounds = (0, 0, 4, 3)
@@ -703,7 +765,7 @@ def test_krasnow_preserve_black_uses_only_pre_reserved_black_pixels():
 
 def test_serverless_krasnow_form_exposes_preserve_black_checked():
     page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
-    assert "toggles:[['preserve_black',true]]" in page
+    assert "toggles:[['preserve_black',true],['tight_pack_geometry',false],['random_rotation',false]]" in page
     assert "favor_black" not in page
 
 

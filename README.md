@@ -24,14 +24,18 @@ Thank you to [@benkrasnow](https://github.com/benkrasnow) for sharing his [MOPA 
 - Select the final Geometry Style independently for compatible Image Styles:
   - Normal Vectors
   - Glyphs
+  - Halftone Newsprint
   - Krasnow Grating
   - Choose by Swatch, which routes different colors to different geometry styles in the same job
-- Configure Glyph geometry, including supported shape families, staggered packing, and invert-fill punch-throughs.
-- Configure Krasnow Grating geometry with patch, spacing, angle, fauxlogram-gradient scope/direction, and painted flow-region controls.
+- Configure Glyph geometry with built-in or uploaded custom shapes, source-driven or seeded size variation, tight packing, independent deterministic rotation, and invert-fill punch-throughs.
+- Configure Halftone Newsprint geometry with multicolor or Black-only output, source-driven or seeded dot sizes, and adjustable physical spacing.
+- Configure Krasnow Grating geometry with built-in or uploaded custom cell shapes, tight packing, independent deterministic rotation, patch, spacing, angle, fauxlogram-gradient scope/direction, and painted flow-region controls.
+- Split globally processed artwork into repeatably positioned panel tiles with configurable blank size, row/column count, assembly gaps, edge inset, workbed origin, ordering, and an assembly manifest/map.
+- Enable Heat Reduction beneath Panel Tiling to download 2–10 cooling projects in a ZIP. Whole filled shapes stay intact and are balanced approximately by engraved area; individual Krasnow strokes are interleaved across the artwork. Every LightBurn project shares a non-engraving T1 alignment perimeter. Run each numbered project once with the same origin and positioning mode, keeping the material in place and allowing cooling between projects. With Panel Tiling, each panel receives its own cooling projects. A single large shape can make the balance uneven or leave a project without engraving geometry.
 - Export non-overlapping color geometry as layered SVG.
 - Export LightBurn `.lbrn2` projects using settings imported from `.clb`, `.lbmat`, or compatible `.lbrn` files.
 - Use SVG-Only mode without uploading laser settings or using LightBurn.
-- Review browser-session or account-backed job history and stream active worker logs from CloudWatch.
+- Review browser-session or account-backed job history, identify retained inputs from compact artwork thumbnails, and load active worker logs from CloudWatch on demand.
 
 ### Palette and material tools
 
@@ -45,14 +49,16 @@ Thank you to [@benkrasnow](https://github.com/benkrasnow) for sharing his [MOPA 
 
 ### Experimental laboratories
 
-- **Color Discovery Lab** — generate parameter grids, photograph and align engraved grids, measure cells, select useful colors, and save resulting settings or palettes.
+- **Color Discovery Lab** — generate LightBurn projects or native `.lbmt` Material Test presets, photograph and align engraved grids, measure cells, select useful colors, and save resulting settings or palettes.
 - **Fauxlographic Etching Lab** — create diffraction calibration grids, analyze photographed results, curate fauxlographic swatches, and generate artwork from measured grating settings.
-- **Depthmap/Relief Engraving Lab** — generate or import relative depth data, apply palette guidance and manual corrections, preview relief and parallax interpretations, and export depthmaps or grating geometry.
+- **Depthmap/Relief Engraving Lab** — generate or import relative depth data, apply palette guidance and manual corrections, export depthmaps or Parallax grating geometry, and build aligned multi-layer LightBurn projects for stacked reliefs, shadow boxes, and topographic maps.
 
 The in-depth guides are available at:
 
 - [MOPA Madness: The Wizzard of Awes' Full Tutorial on Fauxlographic Laser Engraving](https://mopa-laser-rasterizer.com/docs/fauxlogram-tutorial)
 - [Geometric Alchemy: The Wizzard of Awes' Full Guide to Multi-Geometry Rasterizer Jobs](https://mopa-laser-rasterizer.com/docs/multi-geometry-rasterizer-guide)
+- [Heat Reduction: Aligned Cooling Projects](https://mopa-laser-rasterizer.com/docs/heat-reduction)
+- [LightBurn Browser Extension Beta](https://mopa-laser-rasterizer.com/docs/lightburn-browser-integration)
 
 ## Rasterizer workflow
 
@@ -63,6 +69,8 @@ The in-depth guides are available at:
 5. Crop the artwork when needed, choose the processing dimensions and physical pixel size, select the desired palette and Image Style, then choose a Geometry Style or per-swatch routing.
 6. Submit the job, follow its status and logs, and download whichever completed output files are useful for the workflow.
 7. Inspect dimensions, geometry, layers, cut modes, output states, and every laser parameter before framing and testing the job.
+
+Signed-in users can rerun completed or failed retained jobs from Job History using **Rerun exact snapshot** or **Rerun with current palette**. Each creates a new job; the current-palette option requires a linked saved Vault palette. Retained inputs must still be available within the seven-day retention window. Review the new outputs before engraving.
 
 For MOPA color work, Flood Fill has often produced the best combination of engraving quality and run time in this project's testing, but it remains an operator-controlled LightBurn setting that must be validated on the actual system.
 
@@ -111,6 +119,12 @@ feature branch
 
 GitHub Actions uses OpenID Connect to obtain short-lived AWS credentials. No long-lived AWS access key is stored in GitHub. Staging and production use different GitHub environments and narrowly scoped deployment roles. Deployment concurrency is serialized so a new run does not cancel an active deployment.
 
+Release notes live in [`docs/changelog.json`](docs/changelog.json). Add each release to the beginning of the `releases` array; do not replace earlier entries. The serverless build validates the source order and generates `/changelog` for both staging review and production promotion. To preview the deterministic artifact locally:
+
+```bash
+python dev_setup/build_serverless_changelog.py /tmp/changelog.html http://localhost:8000
+```
+
 Workstation deployment remains available through AWS SSO when it is needed. See:
 
 - [GitHub Actions staging deployment](docs/github-actions-staging-deployment.md)
@@ -132,7 +146,9 @@ python app.py
 
 Open <http://localhost:8000>.
 
-The application does not automatically load `.env` files. Export configuration in the shell or use the repository's environment-loading scripts where appropriate. Local submissions run in background threads by default. Set `RASTER_JOB_QUEUE_ENABLED=true` and run `python worker.py` separately to exercise the Redis-backed worker path.
+> **Local only:** `app.py` and the Flask routes exist for workstation development and automated tests. They are not the deployed web application, do not implement the production API Gateway identity boundary, and must not be exposed as a public service.
+
+The application does not automatically load `.env` files. Export configuration in the shell where appropriate. Local submissions run in background threads by default. Set `RASTER_JOB_QUEUE_ENABLED=true` and run `python worker.py` separately to exercise the Redis-backed worker path.
 
 ### Docker
 
@@ -141,7 +157,7 @@ docker build -t mopa-laser-rasterizer .
 docker run --rm -p 8000:8000 mopa-laser-rasterizer
 ```
 
-The image starts Gunicorn with one process and four threads. AWS production uses the same image for one-shot Fargate processing while serving the public frontend and API through the serverless web stack.
+Running the image without a command override starts the local-only Flask server through Gunicorn. AWS production uses the same image for one-shot Fargate processing but overrides the command with `worker.py`; CloudFront and API Gateway serve the public frontend and API.
 
 ### Command-line rasterizer
 
@@ -171,8 +187,8 @@ Core local/runtime variables include:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `UPLOAD_FOLDER` | `./uploads` | Node-local scratch and local artifact storage |
-| `APP_SESSION_SECRET` | Development-only value | Signs Flask and anonymous browser sessions; replace outside local development |
-| `SESSION_COOKIE_SECURE` | `false` | Restricts session cookies to HTTPS when `true` |
+| `APP_SESSION_SECRET` | Development-only value | Signs sessions in the local-only Flask interface |
+| `SESSION_COOKIE_SECURE` | `false` | Restricts local Flask session cookies to HTTPS when `true` |
 | `PUBLIC_APP_URL` | Request origin | Canonical public URL |
 | `DAILY_JOB_LIMIT` | `3` | Flask-path anonymous daily job allowance |
 | `RASTER_JOB_QUEUE_ENABLED` | `false` | Enables the Redis-backed queued worker path |
@@ -192,7 +208,7 @@ Deployment templates and scripts supply additional environment-specific values. 
 
 ```text
 mopa-laser-rasterizer/
-|-- app.py                       Flask bootstrap and local development server
+|-- app.py                       Local-only Flask development/test server
 |-- services.py                  Shared job, storage, account, and palette services
 |-- worker.py                    Redis or AWS job worker entry point
 |-- job_runtime.py               Redis and DynamoDB runtime adapters
@@ -201,7 +217,7 @@ mopa-laser-rasterizer/
 |-- serverless_web/              Static-site build/runtime support
 |-- serverless_cost_guard/       Budget notification and service-control Lambda
 |-- ecs/                         Active serverless AWS CloudFormation templates
-|-- dev_setup/                   Local setup, build, deployment, and recovery scripts
+|-- dev_setup/                   Local setup plus serverless deployment/recovery scripts
 |-- lib/
 |   |-- vector_processing.py     Quantization and vector geometry pipeline
 |   |-- Material_Library.py      Raster job entry point and library integration
@@ -211,8 +227,7 @@ mopa-laser-rasterizer/
 |-- templates/                   Jinja application pages
 |-- static/                      Shared browser assets, media, and documentation art
 |-- tests/                       Regression and deployment-policy tests
-|-- docs/                        Deployment, recovery, and operational documentation
-`-- k8s/                         Retained legacy Kubernetes manifests; not used by production
+`-- docs/                        Deployment, recovery, and operational documentation
 ```
 
 Route modules are discovered by `routes.register_routes()`. Abstract filters are registered through `lib/abstract_filters`; each filter owns its defaults, controls, normalization, and transform implementation.
@@ -238,3 +253,14 @@ The suite covers vector ownership and overlap prevention, SVG and LightBurn expo
 Laser color, texture, depth, and diffraction results depend on the exact laser source, lens, focus, material alloy, finish, preparation, power, speed, frequency, pulse width, interval, scan direction, passes, fixturing, cleaning, and thermal history. A preview color or shared setting does not guarantee a matching physical result.
 
 Use suitable materials, guarding, extraction, fixturing, and manufacturer-approved parameter ranges. Supervise every job and verify generated files in the software that will operate the laser before enabling output.
+
+
+## LightBurn browser integration beta
+
+**Requires LightBurn 2.23 or later**, running on the same computer as the browser.
+
+Chrome and Edge users can import Material Library settings into new or existing Color palettes, create Processing palettes by operation role, and load native projects up to 250 MiB from Job History. The extension connects to local LightBurn; it does not operate the laser. Imports are snapshots and require review.
+
+Use the website's **Guides before you begin** extension link for the download, installation, pairing, and troubleshooting instructions. In LightBurn, enable **Edit > Settings > Extensions > Allow API Access from Network** before pairing. Installation uses **Developer mode > Load unpacked**; updates are manual.
+
+Staging and production downloads are built from the same source but restricted to their respective website origins. The staging build is labeled Development. Existing installations must be updated and reloaded to receive changes. Production connectivity must be verified after promotion.

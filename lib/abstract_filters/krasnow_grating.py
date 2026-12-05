@@ -24,12 +24,18 @@ import math
 import os
 from threading import Lock
 
+from shapely import affinity
 from shapely.affinity import affine_transform
 from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
 
 from .common import number
-from custom_shape import decode_grayscale_mask
+from .packing import (
+    SpatialCollisionIndex,
+    independent_rotation_degrees,
+    placement_variant,
+)
+from custom_shape import decode_alpha_mask, decode_grayscale_mask, svg_to_unit_geometry
 
 
 USES_SOURCE_LUMINANCE = True
@@ -49,12 +55,14 @@ FILL_TARGET_ANGLE_BINS = 4
 DEFAULTS = {
     "preserve_black": 1,
     "cell_shape": "square",
+    "tight_pack_geometry": 0,
+    "random_rotation": 0,
     "grating_render_mode": "line",
     "fauxlogram_gradient_scope": "entire_artwork",
     "fauxlogram_gradient_direction": "top_to_bottom",
     "speed_spread": 1,
-    "gradient_top": 165,
-    "gradient_bottom": 90,
+    "gradient_top": 0,
+    "gradient_bottom": 255,
     "gradient_curve": 1,
     "hue_rotation": .13,
     "saturation_cutoff": .2,
@@ -62,14 +70,15 @@ DEFAULTS = {
     "line_spacing_mm": .06,
     "hue_line_spacing_minimum_mm": .06,
     "hue_line_spacing_maximum_mm": .06,
-    "angle_min": -90,
-    "angle_max": 90,
+    "angle_min": -180,
+    "angle_max": 180,
 }
 
 CELL_SHAPES = (
     "square", "hexagon", "triangle", "diamond", "skull", "heart",
     "space_invader", "ghost", "bat", "alien_head", "paw_print",
     "fish_scale", "puzzle_piece",
+    "custom",
 )
 
 FAUXLOGRAM_GRADIENT_SCOPES = ("entire_artwork", "each_shape")
@@ -155,8 +164,8 @@ def _automatic_fill_dimensions(layer_slots):
 
 def _fill_angle_controls(settings, angle_count):
     """Return center-sampled normal angles for the automatically sized bins."""
-    angle_min = number(settings.get("angle_min"), -90, -180, 180)
-    angle_max = number(settings.get("angle_max"), 90, -180, 180)
+    angle_min = number(settings.get("angle_min"), -180, -180, 180)
+    angle_max = number(settings.get("angle_max"), 180, -180, 180)
     if angle_count <= 1:
         return ((angle_min + angle_max) / 2,)
     span = angle_max - angle_min
@@ -460,8 +469,8 @@ def _gradient_position(x, y, bounds, settings):
 
 
 def _gradient_value_at(x, y, bounds, settings):
-    top = number(settings.get("gradient_top"), 165, 0, 255)
-    bottom = number(settings.get("gradient_bottom"), 90, 0, 255)
+    top = number(settings.get("gradient_top"), 0, 0, 255)
+    bottom = number(settings.get("gradient_bottom"), 255, 0, 255)
     curve = number(settings.get("gradient_curve"), 1, .2, 5)
     position = _gradient_position(x, y, bounds, settings)
     shaped = position ** curve
@@ -505,8 +514,8 @@ def _source_angle(x, y, bounds, settings):
     else:
         value = 127
 
-    angle_min = number(settings.get("angle_min"), -90, -180, 180)
-    angle_max = number(settings.get("angle_max"), 90, -180, 180)
+    angle_min = number(settings.get("angle_min"), -180, -180, 180)
+    angle_max = number(settings.get("angle_max"), 180, -180, 180)
     return angle_min + (value / 255) * (angle_max - angle_min)
 
 
@@ -563,14 +572,26 @@ def _prepare_fauxlogram_flow(settings):
         mask_spec = region.get("mask") if isinstance(region, dict) else None
         if isinstance(mask_spec, dict):
             image = decode_grayscale_mask(mask_spec)
-            values = image.astype(float) / 255.0
+            alpha = decode_alpha_mask(mask_spec)
+            mode = str(region.get("mask_mode") or "silhouette")
+            if mode == "silhouette" and alpha is not None:
+                # Transparent uploads retain a distinct luminance plane so the
+                # same image can switch modes. Silhouette mode intentionally
+                # uses only its alpha plane, matching the legacy behavior.
+                values = alpha.astype(float) / 255.0
+                coverage = None
+            else:
+                values = image.astype(float) / 255.0
+                coverage = alpha.astype(float) / 255.0 if alpha is not None else None
             offset = region.get("mask_offset") or [0, 0]
             offset_x = number(offset[0] if len(offset) > 0 else 0, 0, -1, 1)
             offset_y = number(offset[1] if len(offset) > 1 else 0, 0, -1, 1)
             if region.get("mask_invert"):
                 values = 1.0 - values
             threshold = number(region.get("mask_threshold"), 0.5, 0, 1)
-            active_y, active_x = ((values > 0) & (values >= threshold)).nonzero()
+            active = values >= threshold
+            active &= coverage > 0 if coverage is not None else values > 0
+            active_y, active_x = active.nonzero()
             if len(active_x):
                 width = max(image.shape[1] - 1, 1)
                 height = max(image.shape[0] - 1, 1)
@@ -583,8 +604,9 @@ def _prepare_fauxlogram_flow(settings):
                 painted.append(mask_bounds)
                 masks[index] = {
                     "values": values,
+                    "coverage": coverage,
                     "threshold": threshold,
-                    "mode": str(region.get("mask_mode") or "silhouette"),
+                    "mode": mode,
                     "offset": (offset_x, offset_y),
                 }
         if painted:
@@ -623,6 +645,20 @@ def _flow_mask_value(mask, x, y):
     column = min(values.shape[1] - 1, max(0, round(local_x * (values.shape[1] - 1))))
     row = min(values.shape[0] - 1, max(0, round(local_y * (values.shape[0] - 1))))
     return float(values[row, column])
+
+
+def _flow_mask_coverage(mask, x, y):
+    coverage = mask.get("coverage")
+    if coverage is None:
+        return None
+    offset_x, offset_y = mask.get("offset", (0, 0))
+    local_x = x - offset_x
+    local_y = y - offset_y
+    if not 0 <= local_x <= 1 or not 0 <= local_y <= 1:
+        return 0.0
+    column = min(coverage.shape[1] - 1, max(0, round(local_x * (coverage.shape[1] - 1))))
+    row = min(coverage.shape[0] - 1, max(0, round(local_y * (coverage.shape[0] - 1))))
+    return float(coverage[row, column])
 
 
 def _flow_mask_gradient_angle(mask, x, y, bounds):
@@ -717,7 +753,9 @@ def _painted_flow_controls(x, y, bounds, settings):
         if mask is None:
             continue
         value = _flow_mask_value(mask, nx, ny)
-        if value > 0 and value >= mask["threshold"]:
+        coverage = _flow_mask_coverage(mask, nx, ny)
+        active = coverage > 0 if coverage is not None else value > 0
+        if active and value >= mask["threshold"]:
             region_index = candidate
             mask_value = value
             break
@@ -756,8 +794,8 @@ def _painted_flow_controls(x, y, bounds, settings):
             if region.get("reverse"):
                 position = 1 - position
     curve = number(region.get("curve"), settings.get("gradient_curve", 1), .2, 5)
-    start = number(region.get("gradient_start"), settings.get("gradient_top", 165), 0, 255)
-    end = number(region.get("gradient_end"), settings.get("gradient_bottom", 90), 0, 255)
+    start = number(region.get("gradient_start"), settings.get("gradient_top", 0), 0, 255)
+    end = number(region.get("gradient_end"), settings.get("gradient_bottom", 255), 0, 255)
     control = start + (end - start) * (position ** curve)
     orientation = region.get("orientation", "parallel")
     if orientation == "perpendicular":
@@ -992,6 +1030,20 @@ _GAPPED_CELL_ROW_STEPS = {
     "fish_scale": .9,
 }
 
+# Candidate spacing found from each normalized silhouette's actual footprint.
+# Collision checks below remain authoritative; these values only determine
+# where the bounded greedy search begins.
+_TIGHT_PACK_STEPS = {
+    "skull": (.97, .80),
+    "heart": (.90, .72),
+    "space_invader": (.95, .85),
+    "ghost": (1.0, .95),
+    "bat": (1.0, .70),
+    "alien_head": (.95, .76),
+    "paw_print": (.88, .70),
+    "fish_scale": (.90, .72),
+}
+
 _UNIT_PUZZLE_PIECE = _build_unit_puzzle_piece()
 
 
@@ -1028,7 +1080,86 @@ def _template_polygon(template, center_x, center_y, patch_size):
     )
 
 
-def _tessellated_cells(bounds, patch_size, cell_shape):
+def _tight_packed_icon_cells(
+    bounds, patch_size, cell_shape, custom_template=None,
+    random_rotation=False, seed=1,
+):
+    """Greedily nest decorative silhouettes with bounded deterministic tries."""
+    min_x, min_y, max_x, max_y = bounds
+    canvas = box(min_x, min_y, max_x, max_y)
+    template = (
+        custom_template
+        if custom_template is not None
+        else _GAPPED_CELL_TEMPLATES[cell_shape]
+    )
+    x_multiplier, y_multiplier = _TIGHT_PACK_STEPS.get(cell_shape, (.90, .78))
+    x_step = patch_size * x_multiplier
+    y_step = patch_size * y_multiplier
+    start_row = -3
+    stop_row = math.ceil((max_y - min_y) / y_step) + 3
+    start_column = -3
+    stop_column = math.ceil((max_x - min_x) / x_step) + 3
+    collision_index = SpatialCollisionIndex(patch_size)
+    cells = []
+    rotations = (-12, 12, -6, 6)
+    offsets = ((0, 0), (-.035, 0), (.035, 0), (0, -.025), (0, .025))
+
+    for row in range(start_row, stop_row + 1):
+        center_y = min_y + patch_size / 2 + row * y_step
+        center_x_offset = (row & 1) * x_step / 2
+        for column in range(start_column, stop_column + 1):
+            center_x = min_x + patch_size / 2 + center_x_offset + column * x_step
+            variant = placement_variant(row, column, seed)
+            accepted = None
+            accepted_attempt = None
+            if random_rotation:
+                base_rotation = independent_rotation_degrees(row, column, seed)
+                varied_rotations = (
+                    base_rotation,
+                    base_rotation - 12,
+                    base_rotation + 12,
+                    base_rotation - 6,
+                    base_rotation + 6,
+                )
+                attempts = [
+                    (rotation, offset)
+                    for rotation in varied_rotations
+                    for offset in offsets
+                ]
+            else:
+                varied_rotations = rotations[variant % 4:] + rotations[:variant % 4]
+                attempts = (
+                    [(0, offsets[0])]
+                    + [(rotation, offsets[0]) for rotation in varied_rotations]
+                    + [(0, offset) for offset in offsets[1:]]
+                )
+            for attempt, (rotation, offset) in enumerate(attempts):
+                candidate_x = center_x + offset[0] * patch_size
+                candidate_y = center_y + offset[1] * patch_size
+                polygon = _template_polygon(
+                    template, candidate_x, candidate_y, patch_size
+                )
+                if rotation:
+                    polygon = affinity.rotate(
+                        polygon, rotation, origin=(candidate_x, candidate_y)
+                    )
+                if polygon.intersection(canvas).area <= 1e-12:
+                    continue
+                if collision_index.overlaps(polygon):
+                    continue
+                accepted = polygon
+                accepted_attempt = attempt
+                break
+            if accepted is not None:
+                collision_index.add(accepted)
+                cells.append(((row, column, accepted_attempt), accepted))
+    return cells
+
+
+def _tessellated_cells(
+    bounds, patch_size, cell_shape, tight_pack=False, custom_template=None,
+    random_rotation=False, seed=1,
+):
     """Build a deterministic, globally aligned non-square cell grid.
 
     Hexagon uses ``patch_size`` as the flat-to-flat height of a regular
@@ -1040,11 +1171,35 @@ def _tessellated_cells(bounds, patch_size, cell_shape):
     Full boundary cells are retained so their centers and grating alignment do
     not change when source geometry touches a canvas edge.
     """
+    if tight_pack and (
+        cell_shape in _GAPPED_CELL_TEMPLATES or cell_shape == "custom"
+    ):
+        return _tight_packed_icon_cells(
+            bounds,
+            patch_size,
+            cell_shape,
+            custom_template=custom_template,
+            random_rotation=random_rotation,
+            seed=seed,
+        )
+
     min_x, min_y, max_x, max_y = bounds
     canvas = box(min_x, min_y, max_x, max_y)
     cells = []
 
-    if cell_shape == "hexagon":
+    if cell_shape == "square":
+        start_row = -1
+        stop_row = math.ceil((max_y - min_y) / patch_size) + 1
+        start_column = -1
+        stop_column = math.ceil((max_x - min_x) / patch_size) + 1
+        for row in range(start_row, stop_row + 1):
+            y = min_y + row * patch_size
+            for column in range(start_column, stop_column + 1):
+                x = min_x + column * patch_size
+                polygon = box(x, y, x + patch_size, y + patch_size)
+                if polygon.intersection(canvas).area > 1e-12:
+                    cells.append(((row, column), polygon))
+    elif cell_shape == "hexagon":
         radius = patch_size / math.sqrt(3)
         x_step = 1.5 * radius
         y_step = patch_size
@@ -1114,8 +1269,13 @@ def _tessellated_cells(bounds, patch_size, cell_shape):
                 ))
                 if polygon.intersection(canvas).area > 1e-12:
                     cells.append(((row, column), polygon))
-    elif cell_shape in _GAPPED_CELL_TEMPLATES:
-        row_step = patch_size * _GAPPED_CELL_ROW_STEPS[cell_shape]
+    elif cell_shape in _GAPPED_CELL_TEMPLATES or cell_shape == "custom":
+        template = (
+            custom_template
+            if custom_template is not None
+            else _GAPPED_CELL_TEMPLATES[cell_shape]
+        )
+        row_step = patch_size * _GAPPED_CELL_ROW_STEPS.get(cell_shape, 1.0)
         start_row = -2
         stop_row = math.ceil((max_y - min_y) / row_step) + 2
         start_column = -2
@@ -1129,7 +1289,7 @@ def _tessellated_cells(bounds, patch_size, cell_shape):
                     + column * patch_size
                 )
                 polygon = _template_polygon(
-                    _GAPPED_CELL_TEMPLATES[cell_shape],
+                    template,
                     center_x,
                     center_y,
                     patch_size,
@@ -1154,6 +1314,19 @@ def _tessellated_cells(bounds, patch_size, cell_shape):
                 if polygon.intersection(canvas).area > 1e-12:
                     cells.append(((row, column), polygon))
 
+    if random_rotation:
+        collision_index = SpatialCollisionIndex(patch_size)
+        rotated_cells = []
+        for key, polygon in cells:
+            extra_seed = seed + (int(key[2]) * 104_729 if len(key) > 2 else 0)
+            angle = independent_rotation_degrees(key[0], key[1], extra_seed)
+            candidate = affinity.rotate(polygon, angle, origin="centroid")
+            if collision_index.overlaps(candidate):
+                continue
+            collision_index.add(candidate)
+            rotated_cells.append((key, candidate))
+        cells = rotated_cells
+
     return cells
 
 
@@ -1176,6 +1349,7 @@ def _process_layer_patches(layer_plan, grating_swatches, bounds, settings,
     """Clip one source layer while preserving its original patch order."""
     source_hex, geometry, candidate_indices, gradient_bounds = layer_plan
     fill_plan = settings.get("_fill_layer_plan")
+    prebuilt_cells = bool(settings.get("_prebuilt_cells"))
     fill_mode = fill_plan is not None
     line_spacing = None if fill_mode else _line_spacing_for_color(
         source_hex, settings, scale_factor
@@ -1188,7 +1362,7 @@ def _process_layer_patches(layer_plan, grating_swatches, bounds, settings,
 
     unreported_patches = 0
     for candidate in candidate_indices:
-        if cell_shape == "square":
+        if cell_shape == "square" and not prebuilt_cells:
             x_index, y_index = candidate
             x = min_x + x_index * patch_size
             y = min_y + y_index * patch_size
@@ -1199,7 +1373,7 @@ def _process_layer_patches(layer_plan, grating_swatches, bounds, settings,
         if not region.is_empty and (
             cell_shape == "square" or getattr(region, "area", 0) > 1e-12
         ):
-            if cell_shape == "square":
+            if cell_shape == "square" and not prebuilt_cells:
                 center_x = (patch.bounds[0] + patch.bounds[2]) / 2
                 center_y = (patch.bounds[1] + patch.bounds[3]) / 2
             else:
@@ -1290,12 +1464,33 @@ def remap_layers(processed_layers, target_colors, settings):
     scale_factor = number(settings.get("_scale_factor"), 1, 1e-9, 1000)
     patch_size = number(settings.get("patch_size_mm"), .4, .1, 5) / scale_factor
     cell_shape = _cell_shape(settings)
+    random_rotation = number(settings.get("random_rotation"), 0, 0, 1) >= .5
+    rotation_seed = int(number(settings.get("seed"), 1, 0, 999999))
+    custom_cell_template = None
+    if cell_shape == "custom":
+        custom_cell_template = svg_to_unit_geometry(
+            settings.get("custom_cell_svg"),
+            padding=number(settings.get("custom_cell_padding"), .06, 0, .3),
+        )
     pieces = {swatch: [] for swatch in grating_swatches}
 
     tessellated_cells = None
-    if cell_shape != "square":
-        tessellated_cells = _tessellated_cells(bounds, patch_size, cell_shape)
-    cell_label = "patches" if cell_shape == "square" else f"{cell_shape} cells"
+    use_prebuilt_cells = cell_shape != "square" or random_rotation
+    settings["_prebuilt_cells"] = use_prebuilt_cells
+    if use_prebuilt_cells:
+        tessellated_cells = _tessellated_cells(
+            bounds,
+            patch_size,
+            cell_shape,
+            tight_pack=number(settings.get("tight_pack_geometry"), 0, 0, 1) >= .5,
+            custom_template=custom_cell_template,
+            random_rotation=random_rotation,
+            seed=rotation_seed,
+        )
+    cell_label = (
+        "patches" if cell_shape == "square" and not use_prebuilt_cells
+        else f"{cell_shape} cells"
+    )
 
     layer_plans = []
     total_patches = 0
@@ -1311,7 +1506,7 @@ def remap_layers(processed_layers, target_colors, settings):
             else [geometry]
         )
         for region_geometry in gradient_regions:
-            if cell_shape == "square":
+            if cell_shape == "square" and not use_prebuilt_cells:
                 candidate_indices = _candidate_patch_indices(
                     region_geometry, bounds, patch_size
                 )

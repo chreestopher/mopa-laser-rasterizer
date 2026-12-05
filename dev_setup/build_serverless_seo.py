@@ -31,6 +31,7 @@ route_rewrites = {
 
 
 def static_template(source):
+    source = source.replace('<html lang="en">', '<html lang="en" class="staging-shell-pending">', 1)
     source = source.replace("{% from \"_machine_chrome.html\" import machine_chrome %}\n", "", 1)
     source = source.replace("{% from '_machine_chrome.html' import machine_chrome %}\n", "", 1)
     source = re.sub(r"\s*\{\{ machine_chrome\([^\n]+\) \}\}\n", "\n", source, count=1)
@@ -38,10 +39,10 @@ def static_template(source):
     source = source.replace(
         "</head>",
         "  <meta name=\"robots\" content=\"index,follow,max-image-preview:large\">\n"
-        "  <script>document.documentElement.classList.add('staging-shell-pending');setTimeout(()=>document.documentElement.classList.remove('staging-shell-pending'),3000)</script>\n"
         '  <link rel="stylesheet" href="/machine_chrome.css?v=3">\n'
         '  <link rel="stylesheet" href="/staging-shell.css?v=1">\n'
-        '  <script src="/staging-shell.js?v=3" defer></script>\n'
+        '  <link rel="stylesheet" href="/staging-shell-v2.css">\n'
+        '  <script src="/staging-shell.js?v=4" defer></script>\n'
         "</head>",
         1,
     )
@@ -93,15 +94,30 @@ write_static_page(
     "color-lab.html", "color-lab.html",
     "Explore laser color settings through test grids, photograph and measure the results, and save selected swatches to your palette.",
 )
+write_static_page(
+    "mandala.html", "mandala.html",
+    "Build cuttable multi-layer radial mandala projects from built-in motifs or custom SVG and raster artwork.",
+)
+write_static_page(
+    "spiralgraph.html", "spiralgraph.html",
+    "Create laser-ready rolling-gear artwork with virtual plates, gears, pen holes, and custom SVG or raster-image tracks.",
+)
+(output_root / "spiralgrap.html").write_text(
+    (repo_root / "serverless_web" / "spiralgrap.html").read_text(encoding="utf-8"),
+    encoding="utf-8",
+)
 
 public_paths = [
     "",
     *pages,
     "experimental-laboratories",
     "release-story",
+    "changelog",
     "fauxlographic.html",
     "depthmap.html",
     "color-lab.html",
+    "mandala.html",
+    "spiralgraph.html",
     "community-set",
     "docs",
 ]

@@ -28,6 +28,12 @@ from job_runtime import DynamoJobRuntime, RedisJobRuntime, create_job_runtime
 
 
 AWS_REGION = os.environ.get("AWS_REGION", "us-east-2").strip()
+MATERIAL_LIBRARY_INTENTS = {"color_palette", "hatch_palette", "processing_palette"}
+
+
+def normalize_material_library_intent(value):
+    value = str(value or "color_palette").strip()
+    return value if value in MATERIAL_LIBRARY_INTENTS else "color_palette"
 
 
 def _environment_flag(name, default="false"):
@@ -35,7 +41,7 @@ def _environment_flag(name, default="false"):
 
 
 def create_redis_client():
-    """Create a Redis client usable by local, Kubernetes, and ECS workloads."""
+    """Create a Redis client usable by local and compatible worker runtimes."""
     redis_url = os.environ.get("REDIS_URL", "").strip()
     common_options = {
         "decode_responses": True,
@@ -96,7 +102,7 @@ LIGHTBURN_PALETTE_NAMES = {
 ABSTRACT_FILTER_NAMES = {
     "none", "wave", "voronoi", "shear", "spiral", "mosaic",
     "crystal", "ripple", "glitch", "shattered", "deep_fryer",
-    "halftone_newsprint", "optical_color_mix", "krasnow_grating",
+    "optical_color_mix",
     "structure_tensor_flow",
 }
 ABSTRACT_PRESET_PREFIX = "abstract_"
@@ -368,7 +374,7 @@ def save_user_material_library(user_id, local_file_path, material_name="", summa
     library_id = str(uuid.uuid4())
     filename = os.path.basename(source_filename or local_file_path)
     library_name = str(display_name or filename).strip()[:160] or filename
-    library_intent = "hatch_palette" if library_intent == "hatch_palette" else "color_palette"
+    library_intent = normalize_material_library_intent(library_intent)
     s3_key = f"users/{user_id}/materials/{library_id}/{filename}"
     try:
         # Material libraries are outside the S3 lifecycle rules, so they do
@@ -765,7 +771,7 @@ def rename_user_material_library(user_id, library_id, display_name, laser_source
     library_intent = (
         library.get("library_intent", "color_palette")
         if library_intent is None
-        else ("hatch_palette" if library_intent == "hatch_palette" else "color_palette")
+        else normalize_material_library_intent(library_intent)
     )
     # Community contribution is permanent once accepted for this library.
     laser_community = library.get("laser_community") is True or laser_community is True
@@ -1358,6 +1364,7 @@ def reuse_settings_url(entry):
         "pixel_square_mm": parameters.get("pixel_size_mm", "1"),
         "new_width": parameters.get("processing_width_px", "0"),
         "new_height": parameters.get("processing_height_px", "0"),
+        "white_is": parameters.get("white_is", "engraved"),
         "image_preset": entry.get("image_preset", "cartoon"),
         "colors": parameters.get("colors", []),
         "selected_color_hexes": parameters.get("selected_color_hexes", []),
@@ -1492,9 +1499,9 @@ def parse_abstract_filter_parameters(raw_value):
             # checkbox as text. Normalize it to the same boolean used by the
             # current JSON-producing UI.
             clean[key] = value.lower() == "true"
-        elif key in {"square_dots", "invert", "black_only", "keep_available_colors_as_vectors", "preserve_black"} and isinstance(value, str) and value.lower() in ("true", "false"):
+        elif key in {"square_dots", "invert", "black_only", "keep_available_colors_as_vectors", "preserve_black", "tight_pack_geometry", "random_rotation"} and isinstance(value, str) and value.lower() in ("true", "false"):
             clean[key] = int(value.lower() == "true")
-        elif key in {"transparent", "invert_threshold", "keep_black", "square_dots", "invert", "black_only", "keep_available_colors_as_vectors", "preserve_black"} and isinstance(value, bool):
+        elif key in {"transparent", "invert_threshold", "keep_black", "square_dots", "invert", "black_only", "keep_available_colors_as_vectors", "preserve_black", "tight_pack_geometry", "random_rotation"} and isinstance(value, bool):
             clean[key] = int(value)
         elif isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"Image Style control '{key[:60]}' needs a number. Adjust that control or use Reset settings, then submit the job again.")
@@ -1520,8 +1527,8 @@ def parse_geometry_style_parameters(raw_value):
     parameters.pop("posterize_colors", None)
     if len(parameters) > 24:
         raise ValueError("The Geometry Style settings contain too many controls. Use Reset geometry settings, configure the geometry again, and submit the job again.")
-    if any(key in parameters for key in ("assignments", "glyphs", "krasnow_grating")):
-        if set(parameters) - {"assignments", "glyphs", "krasnow_grating"}:
+    if any(key in parameters for key in ("assignments", "glyphs", "halftone_newsprint", "krasnow_grating")):
+        if set(parameters) - {"assignments", "glyphs", "halftone_newsprint", "krasnow_grating"}:
             raise ValueError("Choose-by-Swatch geometry settings could not be read. Use Reset geometry settings, review the swatch routing, and submit again.")
         assignments = parameters.get("assignments") or {}
         if not isinstance(assignments, dict) or len(assignments) > 64:
@@ -1532,8 +1539,8 @@ def parse_geometry_style_parameters(raw_value):
             style = str(style).strip().lower()
             if not re.fullmatch(r"#[0-9A-F]{6}", color_hex):
                 raise ValueError("A Choose-by-Swatch color could not be read. Reload Rasterizer, review the swatch routing, and submit again.")
-            if style not in {"vectors", "glyphs", "krasnow_grating"}:
-                raise ValueError(f"Choose-by-Swatch routing for {color_hex} has an unsupported geometry. Choose Vectors, Glyphs, or Krasnow and submit again.")
+            if style not in {"vectors", "glyphs", "halftone_newsprint", "krasnow_grating"}:
+                raise ValueError(f"Choose-by-Swatch routing for {color_hex} has an unsupported geometry. Choose Vectors, Glyphs, Halftone Newsprint, or Krasnow and submit again.")
             clean_assignments[color_hex] = style
         clean_assignments["#000000"] = "vectors"
         used_styles = set(clean_assignments.values())
@@ -1542,6 +1549,10 @@ def parse_geometry_style_parameters(raw_value):
             clean["glyphs"] = parse_geometry_style_parameters(
                 parameters.get("glyphs") or {}
             )
+        if "halftone_newsprint" in used_styles:
+            clean["halftone_newsprint"] = parse_geometry_style_parameters(
+                parameters.get("halftone_newsprint") or {}
+            )
         if "krasnow_grating" in used_styles:
             clean["krasnow_grating"] = parse_geometry_style_parameters(
                 parameters.get("krasnow_grating") or {}
@@ -1549,17 +1560,18 @@ def parse_geometry_style_parameters(raw_value):
         return clean
     numeric = {
         "cell_size_mm", "minimum_glyph_ratio", "maximum_glyph_ratio",
-        "non_black_glyph_density", "tone_curve", "contrast", "grid_angle",
+        "non_black_glyph_density", "minimum_dot_ratio", "maximum_dot_ratio",
+        "non_black_dot_density", "tone_curve", "contrast", "grid_angle",
         "glyph_rotation", "seed", "speed_spread", "gradient_top",
         "gradient_bottom", "gradient_curve", "hue_rotation",
         "saturation_cutoff", "patch_size_mm", "line_spacing_mm",
         "hue_line_spacing_minimum_mm", "hue_line_spacing_maximum_mm",
         "angle_min", "angle_max", "custom_glyph_threshold",
-        "custom_glyph_padding",
+        "custom_glyph_padding", "custom_cell_padding",
     }
     toggles = {
-        "invert", "invert_fill", "black_only", "preserve_black",
-        "custom_glyph_invert",
+        "invert", "invert_fill", "black_only", "square_dots", "preserve_black",
+        "custom_glyph_invert", "tight_pack_geometry", "random_rotation",
     }
     shapes = {
         "circle", "square", "diamond", "triangle", "hexagon", "octagon",
@@ -1570,9 +1582,10 @@ def parse_geometry_style_parameters(raw_value):
     cell_shapes = {
         "square", "hexagon", "triangle", "diamond", "skull", "heart",
         "space_invader", "ghost", "bat", "alien_head", "paw_print",
-        "fish_scale", "puzzle_piece",
+        "fish_scale", "puzzle_piece", "custom",
     }
     gradient_scopes = {"entire_artwork", "each_shape"}
+    glyph_size_sources = {"source_brightness", "seeded_variation"}
     grating_render_modes = {"line", "fill"}
     gradient_directions = {
         "top_to_bottom", "bottom_to_top", "left_to_right", "right_to_left",
@@ -1587,7 +1600,14 @@ def parse_geometry_style_parameters(raw_value):
             "The custom glyph image couldn't be used. Remove it and choose a PNG, "
             "JPEG, or WebP image again."
         )
-        if not isinstance(candidate, dict) or set(candidate) != {"width", "height", "data"}:
+        allowed_keys = {"width", "height", "data"}
+        if flow_region_number is not None:
+            allowed_keys.add("alpha")
+        if (
+            not isinstance(candidate, dict)
+            or not {"width", "height", "data"}.issubset(candidate)
+            or set(candidate) - allowed_keys
+        ):
             raise ValueError(message)
         width = candidate.get("width")
         height = candidate.get("height")
@@ -1604,9 +1624,45 @@ def parse_geometry_style_parameters(raw_value):
             raise ValueError(message) from error
         if len(decoded) != width * height:
             raise ValueError(message)
-        return {"width": width, "height": height, "data": encoded}
+        clean_mask = {"width": width, "height": height, "data": encoded}
+        if "alpha" in candidate:
+            encoded_alpha = candidate.get("alpha")
+            if not isinstance(encoded_alpha, str) or len(encoded_alpha) > 21856:
+                raise ValueError(message)
+            try:
+                decoded_alpha = base64.b64decode(encoded_alpha, validate=True)
+            except Exception as error:
+                raise ValueError(message) from error
+            if len(decoded_alpha) != width * height:
+                raise ValueError(message)
+            clean_mask["alpha"] = encoded_alpha
+        return clean_mask
+    def compact_svg(candidate, label):
+        message = (
+            f"The custom {label} SVG couldn't be used. Choose a plain SVG "
+            "containing one or more closed vector shapes."
+        )
+        if not isinstance(candidate, dict) or set(candidate) - {"name", "svg"}:
+            raise ValueError(message)
+        svg_text = candidate.get("svg")
+        if not isinstance(svg_text, str) or not svg_text.strip() or len(svg_text) > 65_536:
+            raise ValueError(message)
+        lowered = svg_text.lower()
+        if not re.search(r"<svg(?:\s|>)", lowered) or any(token in lowered for token in (
+            "<!doctype", "<!entity", "<script", "<foreignobject", "<image",
+            "<use", "javascript:", "data:", "url(", "href=", "xlink:href=",
+        )):
+            raise ValueError(message)
+        return {
+            "name": str(candidate.get("name") or f"custom-{label}.svg")[:120],
+            "svg": svg_text,
+        }
     for key, value in parameters.items():
         if key == "glyph_shape" and value in shapes:
+            clean[key] = value
+        elif key == "glyph_size_source" and value in glyph_size_sources:
+            clean[key] = value
+        elif key == "dot_size_source" and value in glyph_size_sources:
             clean[key] = value
         elif key == "cell_shape" and value in cell_shapes:
             clean[key] = value
@@ -1772,6 +1828,10 @@ def parse_geometry_style_parameters(raw_value):
             }
         elif key == "custom_glyph_mask":
             clean[key] = compact_mask(value)
+        elif key == "custom_glyph_svg":
+            clean[key] = compact_svg(value, "glyph")
+        elif key == "custom_cell_svg":
+            clean[key] = compact_svg(value, "cell")
         elif key in toggles and isinstance(value, bool):
             clean[key] = int(value)
         elif key in toggles and isinstance(value, int) and value in {0, 1}:
@@ -1784,8 +1844,12 @@ def parse_geometry_style_parameters(raw_value):
             raise ValueError(f"Geometry Style control '{str(key)[:60]}' has an invalid value. Use Reset geometry settings, configure it again, and submit the job again.")
     if clean.get("invert_fill") and clean.get("black_only"):
         raise ValueError("Invert Fill and Black Only cannot be used together. Turn off one of those Geometry Style controls and submit again.")
-    if clean.get("glyph_shape") == "custom" and not clean.get("custom_glyph_mask"):
-        raise ValueError("Upload a custom glyph image before submitting the job")
+    if clean.get("glyph_shape") == "custom" and not (
+        clean.get("custom_glyph_mask") or clean.get("custom_glyph_svg")
+    ):
+        raise ValueError("Upload a custom glyph image or SVG before submitting the job.")
+    if clean.get("cell_shape") == "custom" and not clean.get("custom_cell_svg"):
+        raise ValueError("Upload a custom cell SVG before submitting the job.")
     return clean
 
 
@@ -1992,10 +2056,10 @@ def long_running_script(task_id, data, image_path, material_settings_path, uploa
         if image_preset != "abstract" or abstract_filter not in ABSTRACT_FILTER_NAMES:
             abstract_filter = "none"
         geometry_style = str(data.get("geometry_style", "vectors")).strip().lower()
-        if geometry_style not in {"vectors", "glyphs", "krasnow_grating", "by_swatch"}:
+        if geometry_style not in {"vectors", "glyphs", "halftone_newsprint", "krasnow_grating", "by_swatch"}:
             raise ValueError("Choose a valid geometry style")
-        if geometry_style in {"glyphs", "krasnow_grating", "by_swatch"} and abstract_filter in {
-            "halftone_newsprint", "optical_color_mix", "krasnow_grating",
+        if geometry_style in {"glyphs", "halftone_newsprint", "krasnow_grating", "by_swatch"} and abstract_filter in {
+            "optical_color_mix",
         }:
             raise ValueError("This Geometry Style is not available with the selected specialized image style")
         geometry_parameters = parse_geometry_style_parameters(
@@ -2024,6 +2088,9 @@ def long_running_script(task_id, data, image_path, material_settings_path, uploa
             geometry_style,
             json.dumps(geometry_parameters, separators=(",", ":")),
             str(data.get("crop_shape", "")).strip().lower(),
+            str(data.get("white_is", "engraved")).strip().lower(),
+            json.dumps(data.get("panel_tiling") or {"enabled": False}, separators=(",", ":")),
+            json.dumps(data.get("heat_reduction") or {"enabled": False}, separators=(",", ":")),
         ]
 
         def run_process(arguments):

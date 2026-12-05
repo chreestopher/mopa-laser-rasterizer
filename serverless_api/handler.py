@@ -10,15 +10,23 @@ import secrets
 import time
 import uuid
 import re
+from datetime import datetime, timezone
 from copy import deepcopy
 from decimal import Decimal
+from pathlib import Path
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 
 import boto3
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.config import Config
 from botocore.exceptions import ClientError
+
+from dev_setup import release_announcement_email as release_email
+try:
+    from heat_reduction import normalize_heat_reduction
+except ModuleNotFoundError:
+    from lib.heat_reduction import normalize_heat_reduction
 
 
 REGION = os.environ.get("AWS_REGION", "us-east-2")
@@ -29,6 +37,7 @@ ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().casefold()
 COGNITO_USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID", "").strip()
 TTL_SECONDS = int(os.environ.get("JOB_TTL_SECONDS", "604800"))
 MAX_ARTWORK_BYTES = int(os.environ.get("MAX_ARTWORK_BYTES", str(100 * 1024 * 1024)))
+MAX_THUMBNAIL_BYTES = 512 * 1024
 MAX_MATERIAL_BYTES = int(os.environ.get("MAX_MATERIAL_BYTES", str(10 * 1024 * 1024)))
 MATERIAL_LIMIT_MB = f"{MAX_MATERIAL_BYTES / (1024 * 1024):g} MB"
 MAX_RECIPE_BYTES = int(os.environ.get("MAX_RECIPE_BYTES", str(10 * 1024 * 1024)))
@@ -41,7 +50,19 @@ GUEST_QUOTA_SALT = os.environ.get("GUEST_QUOTA_SALT", TABLE_NAME)
 ARTWORK_TELEMETRY_SECONDS = int(os.environ.get("ARTWORK_TELEMETRY_SECONDS", str(30 * 86400)))
 WORKER_LOG_GROUP_NAME = os.environ.get("WORKER_LOG_GROUP_NAME", "").strip()
 PIPE_NAME = os.environ.get("WORKER_PIPE_NAME", "").strip()
+AWS_ACCOUNT_ID = os.environ.get("DEPLOYMENT_ACCOUNT_ID", "").strip()
+RELEASE_EMAIL_SOURCE = os.environ.get("RELEASE_EMAIL_SOURCE", "").strip().casefold()
+RELEASE_EMAIL_CONTACT_LIST = os.environ.get("RELEASE_EMAIL_CONTACT_LIST", "").strip()
+RELEASE_EMAIL_TOPIC = os.environ.get("RELEASE_EMAIL_TOPIC", "").strip()
+RELEASE_EMAIL_CONFIGURATION_SET = os.environ.get("RELEASE_EMAIL_CONFIGURATION_SET", "").strip()
+RELEASE_ANNOUNCEMENT_LIVE_ENABLED = (
+    os.environ.get("RELEASE_ANNOUNCEMENT_LIVE_ENABLED", "false").strip().casefold() == "true"
+)
+RELEASE_ANNOUNCEMENT_PATH = Path(__file__).resolve().parent / "docs" / "releases" / "current-announcement.json"
 MAX_JOB_LOG_EVENTS = max(1, min(10000, int(os.environ.get("MAX_JOB_LOG_EVENTS", "10000"))))
+HIGH_CAPACITY_PROCESSING_AXIS = 800
+MAX_STANDARD_PROCESSING_AXIS = 1600
+MAX_HIGH_RES_PANEL_PIXELS = 40_000_000
 
 s3 = boto3.client(
     "s3", region_name=REGION,
@@ -52,9 +73,31 @@ sqs = boto3.client("sqs", region_name=REGION)
 cognito = boto3.client("cognito-idp", region_name=REGION)
 cloudwatch_logs = boto3.client("logs", region_name=REGION)
 pipes = boto3.client("pipes", region_name=REGION)
+cloudwatch = boto3.client("cloudwatch", region_name=REGION)
+ses = boto3.client("sesv2", region_name=REGION)
+lambda_client = boto3.client("lambda", region_name=REGION)
 table = boto3.resource("dynamodb", region_name=REGION).Table(TABLE_NAME)
 
 SERVICE_CONTROL_KEY = {"pk": "SYSTEM#SERVICE", "sk": "CONTROL"}
+
+
+def needs_high_capacity_worker(width, height):
+    """Return whether requested processing dimensions need the larger worker."""
+    return max(int(width or 0), int(height or 0)) > HIGH_CAPACITY_PROCESSING_AXIS
+
+
+def raster_job_worker_type(data):
+    """Select the existing larger worker for high-capacity raster jobs."""
+    if not isinstance(data, dict):
+        return ""
+    if data.get("high_resolution_panel") is True or data.get("high_capacity_worker") is True:
+        return "high_resolution_panel"
+    try:
+        if needs_high_capacity_worker(data.get("new_width"), data.get("new_height")):
+            return "high_resolution_panel"
+    except (TypeError, ValueError):
+        pass
+    return ""
 
 PALETTE = [
     ("Black", "#000000"), ("Blue", "#0000FF"), ("Red", "#FF0000"),
@@ -71,11 +114,45 @@ PALETTE = [
 MAX_LIGHTBURN_LAYERS = len(PALETTE)
 PALETTE_HEX = {name.casefold(): color for name, color in PALETTE}
 PALETTE_NAMES = {color.upper(): name for name, color in PALETTE}
+SPIRALGRAPH_BUILTIN_COLORS = {
+    "#F45B69", "#FFB34D", "#8BD450", "#43C7BB", "#5596F6", "#B56CE2",
+}
+MATERIAL_LIBRARY_INTENTS = {"color_palette", "hatch_palette", "processing_palette"}
+ADMIN_DURABLE_OBJECT_TYPES = (
+    ("color_palette", "Color Palettes"),
+    ("hatch_palette", "Hatch Palettes"),
+    ("processing_palette", "Processing Palettes"),
+    ("depth_palette", "Depth Palettes"),
+    ("fauxlographic_palette", "Fauxlographic Palettes"),
+    ("fauxlographic_calibration", "Fauxlographic Calibration Sets"),
+    ("color_discovery_grid", "Color Discovery Grids"),
+)
+PROCESSING_PALETTE_ROLES = {"Cut", "Score", "Photo", "Fill", "Shovel", "Cleaning", "3D-Slice"}
+LASER_SOURCE_TYPES = {"", "fiber", "co2", "diode"}
+MOTION_SYSTEM_TYPES = {"", "galvo", "gantry"}
+
+
+def material_library_intent(value):
+    """Normalize saved palette intent while preserving older color-palette records."""
+    value = str(value or "color_palette").strip()
+    return value if value in MATERIAL_LIBRARY_INTENTS else "color_palette"
+
+
+def laser_source_type(value):
+    """Normalize the optional machine family used to filter Processing Palette fields."""
+    value = str(value or "").strip().casefold()
+    return value if value in LASER_SOURCE_TYPES else ""
+
+
+def motion_system_type(value):
+    """Normalize the optional motion system used to filter Processing Palette fields."""
+    value = str(value or "").strip().casefold()
+    return value if value in MOTION_SYSTEM_TYPES else ""
 RASTER_PRESETS = {"cartoon", "color_photograph", "bw_dither_photograph"}
 ABSTRACT_FILTERS = {
     "wave", "voronoi", "shear", "spiral", "mosaic", "crystal", "ripple",
-    "glitch", "deep_fryer", "shattered", "halftone_newsprint", "optical_color_mix",
-    "krasnow_grating", "structure_tensor_flow", "none",
+    "glitch", "deep_fryer", "shattered", "optical_color_mix",
+    "structure_tensor_flow", "none",
 }
 
 
@@ -305,6 +382,298 @@ def admin_service_control(event):
     return response(400, {"message": "Choose pause, continue, or resume"})
 
 
+def admin_state_transitions(event):
+    """Read the existing account-wide Step Functions transition metric once."""
+    denied = require_admin(event)
+    if denied:
+        return denied
+    now = datetime.now(timezone.utc)
+    month_start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+    result = cloudwatch.get_metric_statistics(
+        Namespace="AWS/States",
+        MetricName="ConsumedCapacity",
+        Dimensions=[{"Name": "ServiceMetric", "Value": "StateTransition"}],
+        StartTime=month_start,
+        EndTime=now,
+        Period=3600,
+        Statistics=["Sum"],
+    )
+    transitions = int(round(sum(float(point.get("Sum") or 0) for point in result.get("Datapoints", []))))
+    free_tier = 4000
+    elapsed_days = max((now - month_start).total_seconds() / 86400, 1 / 24)
+    if now.month == 12:
+        next_month = datetime(now.year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        next_month = datetime(now.year, now.month + 1, 1, tzinfo=timezone.utc)
+    month_days = (next_month - month_start).days
+    projected = int(round(transitions * month_days / elapsed_days))
+    return response(200, {
+        "account_id": AWS_ACCOUNT_ID,
+        "region": REGION,
+        "month": month_start.strftime("%Y-%m"),
+        "as_of": int(now.timestamp()),
+        "transitions": transitions,
+        "free_tier": free_tier,
+        "remaining_free": max(0, free_tier - transitions),
+        "used_percent": round((transitions / free_tier) * 100, 1),
+        "projected_transitions": projected,
+        "estimated_charge_usd": round(max(0, transitions - free_tier) * 0.000025, 4),
+    })
+
+
+def current_release_announcement():
+    announcement = release_email.load_announcement(RELEASE_ANNOUNCEMENT_PATH)
+    return announcement, release_email.render_announcement(announcement)
+
+
+def release_campaign_key(campaign_id):
+    return {"pk": "SYSTEM#RELEASE_ANNOUNCEMENT", "sk": f"CAMPAIGN#{campaign_id}"}
+
+
+def release_announcement_status(event):
+    denied = require_admin(event)
+    if denied:
+        return denied
+    announcement, rendered = current_release_announcement()
+    item = table.get_item(Key=release_campaign_key(rendered.campaign_id), ConsistentRead=True).get("Item") or {}
+    required_configuration = all((
+        RELEASE_EMAIL_SOURCE, RELEASE_EMAIL_CONTACT_LIST,
+        RELEASE_EMAIL_TOPIC, RELEASE_EMAIL_CONFIGURATION_SET,
+    ))
+    return response(200, {
+        "release_id": announcement["release_id"],
+        "release_version": announcement["release_version"],
+        "subject": announcement["subject"],
+        "campaign_id": rendered.campaign_id,
+        "content_status": announcement["status"],
+        "test_email_approved": announcement.get("test_email_approved") is True,
+        "live_enabled": RELEASE_ANNOUNCEMENT_LIVE_ENABLED,
+        "configuration_ready": required_configuration,
+        "status": str(item.get("status") or "ready"),
+        "eligible_count": int(item.get("eligible_count") or 0),
+        "sent_count": int(item.get("sent_count") or 0),
+        "failed_count": int(item.get("failed_count") or 0),
+        "announced_at": int(item.get("announced_at") or 0),
+    })
+
+
+def _release_recipients():
+    return release_email.select_recipients(
+        release_email.cognito_member_emails(cognito, COGNITO_USER_POOL_ID),
+        release_email.opted_in_contact_emails(
+            ses, RELEASE_EMAIL_CONTACT_LIST, RELEASE_EMAIL_TOPIC,
+        ),
+    )
+
+
+def _release_recipient_key(campaign_id, email):
+    digest = hashlib.sha256(f"{campaign_id}\0{email}".encode("utf-8")).hexdigest()
+    return {"pk": "SYSTEM#RELEASE_ANNOUNCEMENT", "sk": f"RECIPIENT#{campaign_id}#{digest}"}
+
+
+def _send_release_email(rendered, email):
+    last_error = None
+    for retry in range(4):
+        try:
+            return ses.send_email(
+                FromEmailAddress=RELEASE_EMAIL_SOURCE,
+                Destination={"ToAddresses": [email]},
+                Content={"Simple": {
+                    "Subject": {"Data": rendered.subject, "Charset": "UTF-8"},
+                    "Body": {
+                        "Text": {"Data": rendered.text, "Charset": "UTF-8"},
+                        "Html": {"Data": rendered.html, "Charset": "UTF-8"},
+                    },
+                }},
+                ConfigurationSetName=RELEASE_EMAIL_CONFIGURATION_SET,
+                ListManagementOptions={
+                    "ContactListName": RELEASE_EMAIL_CONTACT_LIST,
+                    "TopicName": RELEASE_EMAIL_TOPIC,
+                },
+                EmailTags=[{"Name": "campaign", "Value": rendered.campaign_id[:256]}],
+            )
+        except ClientError as error:
+            last_error = error
+            code = error.response.get("Error", {}).get("Code", "ClientError")
+            if code not in release_email.RETRYABLE_CODES or retry == 3:
+                raise
+            time.sleep(min(2 ** retry, 4))
+    raise last_error
+
+
+def announce_release(event):
+    denied = require_admin(event)
+    if denied:
+        return denied
+    announcement, rendered = current_release_announcement()
+    if not RELEASE_ANNOUNCEMENT_LIVE_ENABLED:
+        return response(409, {"message": "Release announcements are disabled in this environment."})
+    if announcement["status"] != "approved" or announcement.get("test_email_approved") is not True:
+        return response(409, {"message": "The release announcement has not completed approval."})
+    if not all((RELEASE_EMAIL_SOURCE, RELEASE_EMAIL_CONTACT_LIST,
+                RELEASE_EMAIL_TOPIC, RELEASE_EMAIL_CONFIGURATION_SET)):
+        return response(503, {"message": "Release email delivery is not configured."})
+
+    campaign_key = release_campaign_key(rendered.campaign_id)
+    existing = table.get_item(Key=campaign_key, ConsistentRead=True).get("Item") or {}
+    if str(existing.get("status") or "") == "sent":
+        return response(409, {"message": "This release announcement has already been sent."})
+    if str(existing.get("status") or "") == "sending":
+        return response(409, {"message": "This release announcement is already being sent."})
+
+    now = int(time.time())
+    if existing:
+        try:
+            table.update_item(
+                Key=campaign_key,
+                UpdateExpression="SET #status=:sending, eligible_count=:count, updated_at=:now",
+                ConditionExpression="#status=:failed",
+                ExpressionAttributeNames={"#status": "status"},
+                ExpressionAttributeValues={
+                    ":sending": "sending", ":failed": "failed",
+                    ":count": 0, ":now": now,
+                },
+            )
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return response(409, {"message": "This release announcement is already being sent."})
+            raise
+    else:
+        try:
+            table.put_item(
+                Item={**campaign_key, "status": "sending", "release_id": announcement["release_id"],
+                      "eligible_count": 0, "created_at": now, "updated_at": now},
+                ConditionExpression="attribute_not_exists(pk)",
+            )
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return response(409, {"message": "This release announcement is already being sent."})
+            raise
+
+    try:
+        lambda_client.invoke(
+            FunctionName=os.environ["AWS_LAMBDA_FUNCTION_NAME"],
+            InvocationType="Event",
+            Payload=json.dumps({
+                "internal_action": "send_release_announcement",
+                "campaign_id": rendered.campaign_id,
+            }, separators=(",", ":")).encode("utf-8"),
+        )
+    except Exception:
+        table.update_item(
+            Key=campaign_key,
+            UpdateExpression="SET #status=:failed, updated_at=:now",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={":failed": "failed", ":now": int(time.time())},
+        )
+        raise
+    return response(202, {"status": "sending", "campaign_id": rendered.campaign_id})
+
+
+def deliver_release_announcement(campaign_id):
+    announcement, rendered = current_release_announcement()
+    if not secrets.compare_digest(str(campaign_id or ""), rendered.campaign_id):
+        raise ValueError("Release announcement campaign does not match the deployed content")
+    campaign_key = release_campaign_key(rendered.campaign_id)
+    recipients = _release_recipients()
+    if not recipients:
+        table.update_item(
+            Key=campaign_key,
+            UpdateExpression="SET #status=:failed, eligible_count=:zero, failed_count=:zero, updated_at=:now",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={
+                ":failed": "failed", ":zero": 0, ":now": int(time.time()),
+            },
+        )
+        return {"status": "failed", "sent_count": 0, "failed_count": 0}
+    table.update_item(
+        Key=campaign_key,
+        UpdateExpression="SET eligible_count=:count, updated_at=:now",
+        ConditionExpression="#status=:sending",
+        ExpressionAttributeNames={"#status": "status"},
+        ExpressionAttributeValues={
+            ":sending": "sending", ":count": len(recipients), ":now": int(time.time()),
+        },
+    )
+    for ordinal, email in enumerate(recipients, 1):
+        recipient_key = _release_recipient_key(rendered.campaign_id, email)
+        try:
+            # Atomically claim new recipients or confirmed failures only. A sent
+            # or ambiguous in-flight attempt must never be sent again here.
+            table.update_item(
+                Key=recipient_key,
+                UpdateExpression="SET #state=:attempting, ordinal=:ordinal, updated_at=:now",
+                ConditionExpression="attribute_not_exists(pk) OR #state=:failed",
+                ExpressionAttributeNames={"#state": "state"},
+                ExpressionAttributeValues={
+                    ":attempting": "attempting", ":failed": "failed",
+                    ":ordinal": ordinal, ":now": int(time.time()),
+                },
+            )
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                continue
+            raise
+        try:
+            sent = _send_release_email(rendered, email)
+        except ClientError as error:
+            table.update_item(
+                Key=recipient_key,
+                UpdateExpression="SET #state=:failed, error_code=:code, updated_at=:now",
+                ExpressionAttributeNames={"#state": "state"},
+                ExpressionAttributeValues={
+                    ":failed": "failed",
+                    ":code": error.response.get("Error", {}).get("Code", "ClientError"),
+                    ":now": int(time.time()),
+                },
+            )
+        else:
+            # If recording success fails, retain 'attempting': SES may have
+            # accepted the email, so treating this as retryable risks duplicates.
+            table.update_item(
+                Key=recipient_key,
+                UpdateExpression="SET #state=:sent, message_id=:message, updated_at=:now REMOVE error_code",
+                ExpressionAttributeNames={"#state": "state"},
+                ExpressionAttributeValues={
+                    ":sent": "sent", ":message": str(sent.get("MessageId") or ""),
+                    ":now": int(time.time()),
+                },
+            )
+
+    records = []
+    query = {
+        "KeyConditionExpression": (
+            Key("pk").eq("SYSTEM#RELEASE_ANNOUNCEMENT")
+            & Key("sk").begins_with(f"RECIPIENT#{rendered.campaign_id}#")
+        ),
+        "ConsistentRead": True,
+    }
+    while True:
+        page = table.query(**query)
+        records.extend(page.get("Items", []))
+        if not page.get("LastEvaluatedKey"):
+            break
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    sent_count = sum(str(item.get("state") or "") == "sent" for item in records)
+    failed_count = sum(str(item.get("state") or "") != "sent" for item in records)
+    status = "sent" if failed_count == 0 and sent_count == len(recipients) else "failed"
+    completed = int(time.time())
+    table.update_item(
+        Key=campaign_key,
+        UpdateExpression=("SET #status=:status, sent_count=:sent, failed_count=:failed, "
+                          "updated_at=:now, announced_at=:announced"),
+        ExpressionAttributeNames={"#status": "status"},
+        ExpressionAttributeValues={
+            ":status": status, ":sent": sent_count, ":failed": failed_count,
+            ":now": completed, ":announced": completed if status == "sent" else 0,
+        },
+    )
+    return {
+        "status": status, "sent_count": sent_count, "failed_count": failed_count,
+        "announced_at": completed if status == "sent" else 0,
+    }
+
+
 def safe_name(value, fallback):
     value = os.path.basename(str(value or "")).strip()
     clean = "".join(char if char.isalnum() or char in "._-" else "_" for char in value).strip("._")
@@ -352,6 +721,22 @@ def ordered_output_descriptors(task_id, source_name, objects):
         output_descriptor(task_id, source_name, obj)
         for obj in sorted(objects, key=raster_output_sort_key)
     ]
+
+
+def input_thumbnail_url(task_id, record, history):
+    """Sign only the browser-generated thumbnail recorded for this owned job."""
+    key = str(record.get("thumbnail_key") or history.get("thumbnail_key") or "")
+    if not key.startswith(f"jobs/{task_id}/inputs/thumbnail-"):
+        return ""
+    return s3.generate_presigned_url(
+        "get_object",
+        Params={
+            "Bucket": BUCKET,
+            "Key": key,
+            "ResponseContentDisposition": "inline",
+        },
+        ExpiresIn=900,
+    )
 
 
 def token_hash(token):
@@ -432,17 +817,23 @@ def public_library_summary(summary):
         settings = item.get("settings") if isinstance(item.get("settings"), dict) else {}
         entries.append({
             "entry_id": int(item.get("entry_id") if item.get("entry_id") is not None else len(entries)),
+            "entry_ref": str(item.get("entry_ref") or ""),
             "description": description,
             "material": str(item.get("material") or ""),
+            "library_material": str(item.get("library_material") or item.get("material") or ""),
+            "material_path": [str(part) for part in item.get("material_path") or []],
+            "thickness": str(item.get("thickness") or ""),
             "type": str(item.get("type") or "Setting"),
             "hex": PALETTE_HEX.get(description.casefold(), ""),
             "angle": str(settings.get("angle") or "0"),
             "interval": str(settings.get("interval") or ""),
             "settings": settings,
+            "sub_layers": item.get("sub_layers") if isinstance(item.get("sub_layers"), list) else [],
         })
     return {
         "entry_count": int(summary.get("entry_count") or len(entries)),
         "material_names": [str(name) for name in summary.get("material_names") or []],
+        "logical_material_names": [str(name) for name in summary.get("logical_material_names") or []],
         "entries": entries,
     }
 
@@ -560,7 +951,7 @@ def publish_community_palette(event):
         source = owned_material(owner, source_id)
         if not source:
             return response(404, {"message": "Saved palette not found"})
-        if source.get("library_intent") == "hatch_palette":
+        if material_library_intent(source.get("library_intent")) != "color_palette":
             raise ValueError("Only Color Palettes can be added to Community Set")
         summary = public_library_summary(source.get("summary"))
         available = {int(entry["entry_id"]): entry for entry in summary["entries"]}
@@ -743,7 +1134,9 @@ def account_resources(event):
             "laser_source": str(item.get("laser_source") or ""),
             "lens_field_of_view": str(item.get("lens_field_of_view") or ""),
             "notes": str(item.get("notes") or ""),
-            "library_intent": "hatch_palette" if item.get("library_intent") == "hatch_palette" else "color_palette",
+            "library_intent": material_library_intent(item.get("library_intent")),
+            "laser_source_type": laser_source_type(item.get("laser_source_type")),
+            "motion_system_type": motion_system_type(item.get("motion_system_type")),
             "summary": public_library_summary(item.get("summary")),
         } for item in materials],
         "depth_palettes": [{
@@ -777,6 +1170,9 @@ LAST_USED_FORM_FIELDS = {
         "material_choice", "material_name", "pixel_square_mm", "new_width", "new_height",
         "image_preset", "filter_parameters", "cut_mode", "preserve_black_outlines",
         "geometry_style", "geometry_style_parameters",
+        "panel_tiling",
+        "heat_reduction",
+        "white_is",
         "color_matching_mode", "color_matching_hue_weight",
         "color_matching_saturation_weight", "color_matching_lightness_weight",
     },
@@ -840,7 +1236,7 @@ def clean_last_used_form(name, snapshot):
             elif parameter == "cell_shape" and parameter_value in {
                 "square", "hexagon", "triangle", "diamond", "skull",
                 "heart", "space_invader", "ghost", "bat",
-                "alien_head", "paw_print", "fish_scale", "puzzle_piece",
+                "alien_head", "paw_print", "fish_scale", "puzzle_piece", "custom",
             }:
                 cleaned[parameter] = parameter_value
             elif parameter == "grating_render_mode" and parameter_value in {
@@ -851,9 +1247,26 @@ def clean_last_used_form(name, snapshot):
                 "circle", "square", "diamond", "triangle", "hexagon",
                 "octagon", "star", "cross", "bar", "skull", "heart",
                 "space_invader", "ghost", "bat", "alien_head",
-                "paw_print", "fish_scale", "puzzle_piece", "mixed",
+                "paw_print", "fish_scale", "puzzle_piece", "mixed", "custom",
             }:
                 cleaned[parameter] = parameter_value
+            elif parameter in {"glyph_size_source", "dot_size_source"} and parameter_value in {
+                "source_brightness", "seeded_variation",
+            }:
+                cleaned[parameter] = parameter_value
+            elif geometry and parameter in {"custom_glyph_svg", "custom_cell_svg"}:
+                if (
+                    isinstance(parameter_value, dict)
+                    and isinstance(parameter_value.get("svg"), str)
+                    and len(parameter_value["svg"]) <= 65_536
+                ):
+                    cleaned[parameter] = {
+                        "name": str(parameter_value.get("name") or "custom-shape.svg")[:120],
+                        "svg": parameter_value["svg"],
+                    }
+            elif geometry and parameter == "custom_glyph_mask":
+                if isinstance(parameter_value, dict):
+                    cleaned[parameter] = parameter_value
             elif parameter == "fauxlogram_gradient_scope" and parameter_value in {
                 "entire_artwork", "each_shape",
             }:
@@ -880,22 +1293,58 @@ def clean_last_used_form(name, snapshot):
                         character in "0123456789ABCDEF"
                         for character in str(color_hex).upper()[1:]
                     )
-                    and assigned_style in {"vectors", "glyphs", "krasnow_grating"}
+                    and assigned_style in {"vectors", "glyphs", "halftone_newsprint", "krasnow_grating"}
                 }
                 clean_assignments["#000000"] = "vectors"
-                clean_parameters = {
-                    "assignments": clean_assignments,
-                    "glyphs": clean_parameter_map(value.get("glyphs") or {}, geometry=True),
-                    "krasnow_grating": clean_parameter_map(
+                used_styles = set(clean_assignments.values())
+                clean_parameters = {"assignments": clean_assignments}
+                if "glyphs" in used_styles:
+                    clean_parameters["glyphs"] = clean_parameter_map(
+                        value.get("glyphs") or {}, geometry=True
+                    )
+                if "halftone_newsprint" in used_styles:
+                    clean_parameters["halftone_newsprint"] = clean_parameter_map(
+                        value.get("halftone_newsprint") or {}, geometry=True
+                    )
+                if "krasnow_grating" in used_styles:
+                    clean_parameters["krasnow_grating"] = clean_parameter_map(
                         value.get("krasnow_grating") or {}, geometry=True
-                    ),
-                }
+                    )
             else:
                 clean_parameters = clean_parameter_map(
                     value, geometry=key == "geometry_style_parameters"
                 )
             clean_values[key] = clean_parameters
-        elif key == "geometry_style" and value in {"vectors", "glyphs", "krasnow_grating", "by_swatch"}:
+        elif key == "heat_reduction":
+            try:
+                clean_values[key] = normalize_heat_reduction(value)
+            except ValueError:
+                continue
+        elif key == "panel_tiling" and isinstance(value, dict):
+            clean_values[key] = {
+                parameter: parameter_value
+                for parameter, parameter_value in value.items()
+                if parameter in {
+                    "tile_width_mm", "tile_height_mm", "columns", "rows",
+                    "gap_x_mm", "gap_y_mm", "edge_inset_mm", "workbed_width_mm",
+                    "workbed_height_mm", "origin_x_mm", "origin_y_mm", "order", "include_tile_ids",
+                    "fit_mode", "align_x", "align_y", "padding_mode", "padding_swatch_hex",
+                    "border_mode", "border_swatch_hex", "border_width_mm",
+                }
+                and (
+                    isinstance(parameter_value, bool)
+                    or clean_number(parameter_value) is not None
+                    or parameter == "order" and parameter_value in {"row_major", "column_major", "serpentine"}
+                    or parameter == "fit_mode" and parameter_value in {"stretch", "fit", "fill"}
+                    or parameter in {"align_x", "align_y"} and parameter_value in {"start", "center", "end"}
+                    or parameter == "padding_mode" and parameter_value in {"unengraved", "swatch"}
+                    or parameter == "border_mode" and parameter_value in {"none", "assembly", "panel"}
+                    or parameter in {"padding_swatch_hex", "border_swatch_hex"}
+                    and isinstance(parameter_value, str)
+                    and (not parameter_value or re.fullmatch(r"#[0-9A-Fa-f]{6}", parameter_value))
+                )
+            }
+        elif key == "geometry_style" and value in {"vectors", "glyphs", "halftone_newsprint", "krasnow_grating", "by_swatch"}:
             clean_values[key] = value
         elif isinstance(value, bool):
             clean_values[key] = value
@@ -932,6 +1381,34 @@ def clean_account_preferences(data):
             for library_id, mapping in list(assignments.items())[:100]
             if str(library_id).strip() and isinstance(mapping, dict)
         }
+    processing_assignments = data.get("processing_palette_role_assignments")
+    if isinstance(processing_assignments, dict):
+        cleaned_processing = {}
+        for library_id, mapping in list(processing_assignments.items())[:100]:
+            if not str(library_id).strip() or not isinstance(mapping, dict):
+                continue
+            materials = mapping.get("materials")
+            if isinstance(materials, dict):
+                cleaned_materials = {}
+                for material, role_mapping in list(materials.items())[:500]:
+                    material_name = str(material).strip()[:160]
+                    if not material_name or not isinstance(role_mapping, dict):
+                        continue
+                    cleaned_materials[material_name] = {
+                        str(role).title(): str(name).strip()[:160]
+                        for role, name in list(role_mapping.items())[:len(PROCESSING_PALETTE_ROLES)]
+                        if str(role).title() in PROCESSING_PALETTE_ROLES
+                    }
+                cleaned_processing[str(library_id)[:80]] = {"materials": cleaned_materials}
+            else:
+                # Retain the original flat format so existing one-material Processing
+                # Palettes keep their saved defaults until they are next edited.
+                cleaned_processing[str(library_id)[:80]] = {
+                    str(role).title(): str(name).strip()[:160]
+                    for role, name in list(mapping.items())[:len(PROCESSING_PALETTE_ROLES)]
+                    if str(role).title() in PROCESSING_PALETTE_ROLES
+                }
+        clean["processing_palette_role_assignments"] = cleaned_processing
     for name in LAST_USED_FORM_FIELDS:
         snapshot = clean_last_used_form(name, data.get(name))
         if snapshot:
@@ -976,10 +1453,29 @@ def preserve_material_assignment_names(owner, library_id, old_description, new_d
         if str(description).strip().casefold() == str(old_description).strip().casefold():
             mapping[color] = new_description
             changed = True
+    processing_assignments = dict(preferences.get("processing_palette_role_assignments") or {})
+    processing_mapping = dict(processing_assignments.get(library_id) or {})
+    processing_scopes = processing_mapping.get("materials")
+    if isinstance(processing_scopes, dict):
+        for role_mapping in processing_scopes.values():
+            if not isinstance(role_mapping, dict):
+                continue
+            for role, description in list(role_mapping.items()):
+                if str(description).strip().casefold() == str(old_description).strip().casefold():
+                    role_mapping[role] = new_description
+                    changed = True
+    else:
+        for role, description in list(processing_mapping.items()):
+            if str(description).strip().casefold() == str(old_description).strip().casefold():
+                processing_mapping[role] = new_description
+                changed = True
     if not changed:
         return
     assignments[library_id] = mapping
     preferences["material_library_color_assignments"] = assignments
+    if processing_mapping:
+        processing_assignments[library_id] = processing_mapping
+        preferences["processing_palette_role_assignments"] = processing_assignments
     preferences = clean_account_preferences(preferences)
     table.put_item(Item={**key, "preferences": dynamo_value(preferences), "updated_at": int(time.time())})
 
@@ -1075,6 +1571,18 @@ def admin_job(event, task_id):
     live = runtime(task_id) or {}
     logs = job_logs(task_id, live)
     error_message = str(live.get("error_message") or history.get("error_message") or "")
+    source_name = str(history.get("source_name") or record.get("source_name") or "Artwork")
+    artifact_prefix = str(record.get("artifact_prefix") or (
+        f"jobs/{task_id}/" if record.get("guest") is True else f"users/{owner}/jobs/{task_id}/"
+    ))
+    options = {"Bucket": BUCKET, "Prefix": artifact_prefix.rstrip("/") + "/outputs/"}
+    objects = []
+    while True:
+        page = s3.list_objects_v2(**options)
+        objects.extend(obj for obj in page.get("Contents", []) if not obj["Key"].endswith("/"))
+        if not page.get("NextContinuationToken"):
+            break
+        options["ContinuationToken"] = page["NextContinuationToken"]
     return response(200, {
         "task_id": task_id,
         "status": str(live.get("status") or record.get("status") or history.get("status") or "unknown"),
@@ -1090,6 +1598,7 @@ def admin_job(event, task_id):
         "updated_at": int(live.get("updated_at") or history.get("updated_at") or record.get("updated_at") or 0),
         "error": error_message,
         "logs": visible_job_logs(logs, error_message),
+        "outputs": ordered_output_descriptors(task_id, source_name, objects),
         "queued": str(live.get("status") or "").lower() == "pending" and bool(live.get("payload")),
     })
 
@@ -1109,6 +1618,7 @@ def admin_users(event):
         for user in result.get("Users", []):
             attributes = {entry["Name"]: entry["Value"] for entry in user.get("Attributes", [])}
             users.append({
+                "user_id": str(attributes.get("sub") or ""),
                 "email": str(attributes.get("email") or ""),
                 "status": str(user.get("UserStatus") or ""),
                 "enabled": bool(user.get("Enabled")),
@@ -1120,6 +1630,76 @@ def admin_users(event):
             break
     users.sort(key=lambda item: item["created_at"], reverse=True)
     return response(200, {"count": len(users), "users": users})
+
+
+def admin_object_counts(event):
+    """Count durable, user-owned logical resources in this deployment's table."""
+    denied = require_admin(event)
+    if denied:
+        return denied
+    counts = {object_type: 0 for object_type, _label in ADMIN_DURABLE_OBJECT_TYPES}
+    user_counts = {}
+    durable_sk = (
+        Attr("sk").begins_with("MATERIAL#")
+        | Attr("sk").begins_with("DEPTHPALETTE#")
+        | Attr("sk").begins_with("HOLORECIPE#")
+        | Attr("sk").begins_with("HOLOCALIBRATION#")
+        | Attr("sk").begins_with("COLORDISCOVERY#")
+    )
+    options = {
+        "ProjectionExpression": "pk, sk, library_intent",
+        "FilterExpression": Attr("pk").begins_with("USER#") & durable_sk,
+        "ConsistentRead": False,
+    }
+    while True:
+        result = table.scan(**options)
+        for item in result.get("Items", []):
+            sort_key = str(item.get("sk") or "")
+            object_type = ""
+            if sort_key.startswith("MATERIAL#"):
+                object_type = material_library_intent(item.get("library_intent"))
+            elif sort_key.startswith("DEPTHPALETTE#"):
+                object_type = "depth_palette"
+            elif sort_key.startswith("HOLORECIPE#"):
+                object_type = "fauxlographic_palette"
+            elif sort_key.startswith("HOLOCALIBRATION#"):
+                object_type = "fauxlographic_calibration"
+            elif sort_key.startswith("COLORDISCOVERY#"):
+                object_type = "color_discovery_grid"
+            if not object_type:
+                continue
+            counts[object_type] += 1
+            owner = str(item.get("pk") or "").removeprefix("USER#")
+            if owner:
+                owner_counts = user_counts.setdefault(
+                    owner, {kind: 0 for kind, _label in ADMIN_DURABLE_OBJECT_TYPES},
+                )
+                owner_counts[object_type] += 1
+        last_key = result.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        options["ExclusiveStartKey"] = last_key
+    objects = [
+        {"type": object_type, "label": label, "count": counts[object_type]}
+        for object_type, label in ADMIN_DURABLE_OBJECT_TYPES
+    ]
+    users = [
+        {
+            "user_id": owner,
+            "total": sum(owner_counts.values()),
+            "objects": [
+                {"type": object_type, "label": label, "count": owner_counts[object_type]}
+                for object_type, label in ADMIN_DURABLE_OBJECT_TYPES
+                if owner_counts[object_type]
+            ],
+        }
+        for owner, owner_counts in user_counts.items()
+    ]
+    users.sort(key=lambda user: (-user["total"], user["user_id"]))
+    return response(200, {
+        "total": sum(counts.values()), "objects": objects,
+        "user_count": len(users), "users": users,
+    })
 
 
 def cancel_admin_job(event, task_id):
@@ -1308,6 +1888,14 @@ def account_job(event, task_id):
     outputs = ordered_output_descriptors(task_id, source_name, objects)
     status = (live.get("status") if live and live.get("user_id") == owner else None) or record.get("status") or history.get("status") or "unknown"
     terminal_status = str(status).lower() in {"completed", "failed"}
+    rerunnable = bool(terminal_status and live and live.get("user_id") == owner and live.get("payload"))
+    current_palette_available = bool(
+        rerunnable and (
+            live.get("saved_material_library_id")
+            or live.get("generated_recipe_id")
+            or live.get("saved_holographic_recipe_id")
+        )
+    )
     ended_at = 0
     if terminal_status:
         ended_at = int(
@@ -1330,7 +1918,10 @@ def account_job(event, task_id):
         "error": error_message,
         "logs": visible_job_logs(logs, error_message) if include_logs else None,
         "logs_included": include_logs,
+        "thumbnail_url": input_thumbnail_url(task_id, record, history),
         "outputs": outputs,
+        "rerunnable": rerunnable,
+        "current_palette_available": current_palette_available,
     })
 
 
@@ -1349,6 +1940,222 @@ def delete_account_job(event, task_id):
 
     deleted_assets, _ = delete_job_assets_and_records(task_id, owner, record)
     return response(200, {"task_id": task_id, "deleted": True, "deleted_assets": deleted_assets})
+
+
+def rerun_input_destination(source_key, source_task_id, new_task_id, index):
+    """Return a unique task-scoped destination for one retained rerun input."""
+    source_prefix = f"jobs/{source_task_id}/inputs/"
+    if source_key.startswith(source_prefix):
+        suffix = source_key[len(source_prefix):]
+    elif "/materials/" in source_key:
+        suffix = f"material-{source_key.rsplit('/', 1)[-1]}"
+    elif "/holographic-recipes/" in source_key:
+        suffix = f"recipe-{source_key.rsplit('/', 1)[-1]}"
+    else:
+        suffix = f"snapshot-{index}-{source_key.rsplit('/', 1)[-1]}"
+    return f"jobs/{new_task_id}/inputs/{safe_name(suffix, f'snapshot-{index}.bin')}"
+
+
+def replace_job_asset_keys(value, replacements, source_task_id, new_task_id):
+    """Recursively retarget a retained worker payload to its new job snapshot."""
+    if isinstance(value, dict):
+        return {
+            key: replace_job_asset_keys(item, replacements, source_task_id, new_task_id)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [replace_job_asset_keys(item, replacements, source_task_id, new_task_id) for item in value]
+    if isinstance(value, str):
+        if value in replacements:
+            return replacements[value]
+        return value.replace(source_task_id, new_task_id)
+    return value
+
+
+def current_recipe_rerun_assets(owner, live, payload, new_task_id):
+    """Build task-scoped material and recipe snapshots from the current saved palette."""
+    recipe_id = str(live.get("generated_recipe_id") or live.get("saved_holographic_recipe_id") or "")
+    recipe = owned_recipe(owner, recipe_id)
+    if not recipe:
+        raise ValueError("The saved Fauxlographic Palette used by this job no longer exists")
+    profile_bytes = s3.get_object(Bucket=BUCKET, Key=recipe["s3_key"])["Body"].read(MAX_RECIPE_BYTES + 1)
+    if len(profile_bytes) > MAX_RECIPE_BYTES:
+        raise ValueError("The saved Fauxlographic Palette is too large to rerun")
+    profile = json.loads(profile_bytes)
+    measured = profile.get("recipes") if isinstance(profile, dict) else None
+    if fauxlographic_schema_version(profile) < 2 or not isinstance(measured, list) or not measured:
+        raise ValueError("Only self-contained Fauxlographic Palettes can be used by Rasterizer")
+    selected_indexes = payload.get("selected_recipe_indexes")
+    if not isinstance(selected_indexes, list) or not selected_indexes:
+        selected_indexes = list(range(len(measured)))
+    if any(not isinstance(index, int) or index < 0 or index >= len(measured) for index in selected_indexes):
+        raise ValueError("The current Fauxlographic Palette no longer contains every selected swatch")
+    selections = [{"recipe_id": recipe_id, "recipe_index": index} for index in selected_indexes]
+    material_label = str(live.get("generated_material_name") or recipe.get("name") or "Fauxlographic Palette")
+    library_root = selected_settings_root(owner, selections, material_label)
+    embedded_black_name = ""
+    black_setting = usable_preserved_black_setting(profile.get("black_setting"))
+    if black_setting is not None:
+        embedded_black_name = "Rasterizer Preserved Black"
+        target_material = library_root.find("./Material")
+        black_entry = ET.SubElement(target_material, "Entry", {
+            "Thickness": "-1.0000", "Desc": embedded_black_name,
+            "NoThickTitle": embedded_black_name,
+        })
+        black_cut = lightburn_snapshot_element(black_setting["laser_settings"])
+        black_index = black_cut.find("./index")
+        if black_index is None:
+            black_index = ET.SubElement(black_cut, "index")
+        black_index.set("Value", "0")
+        black_name = black_cut.find("./name")
+        if black_name is None:
+            black_name = ET.SubElement(black_cut, "name")
+        black_name.set("Value", embedded_black_name)
+        black_entry.append(black_cut)
+    material_bytes = ET.tostring(library_root, encoding="utf-8", xml_declaration=True)
+    if len(material_bytes) > MAX_MATERIAL_BYTES:
+        raise ValueError("The current Fauxlographic Palette is too large to rerun")
+    material_name = safe_name(f"{material_label}.clb", "fauxlographic-palette.clb")
+    recipe_name = safe_name(recipe.get("original_name"), "recipe.json")
+    material_key = f"jobs/{new_task_id}/inputs/material-{material_name}"
+    recipe_key = f"jobs/{new_task_id}/inputs/recipe-{recipe_name}"
+    s3.put_object(Bucket=BUCKET, Key=material_key, Body=material_bytes, ContentType="application/xml")
+    s3.put_object(Bucket=BUCKET, Key=recipe_key, Body=profile_bytes, ContentType="application/json")
+    return material_key, recipe_key, embedded_black_name, material_label
+
+
+def rerun_account_job(event, source_task_id):
+    """Create a fresh queued job from one owned, retained terminal job."""
+    owner = user_id(event)
+    source_owner = table.get_item(
+        Key={"pk": f"JOB#{source_task_id}", "sk": "OWNER"}, ConsistentRead=True,
+    ).get("Item")
+    source_live = runtime(source_task_id)
+    if not source_owner or source_owner.get("user_id") != owner or not source_live or source_live.get("user_id") != owner:
+        return response(404, {"message": "Job not found"})
+    source_history = table.get_item(
+        Key={"pk": f"USER#{owner}", "sk": str(source_owner.get("history_sk") or "")},
+        ConsistentRead=True,
+    ).get("Item") or {}
+    status = str(source_live.get("status") or source_owner.get("status") or "").lower()
+    if status not in {"completed", "failed"} or not source_live.get("payload"):
+        return response(409, {"message": "Only completed or failed retained jobs can be rerun"})
+    mode = str(body_json(event).get("mode") or "exact").strip().lower()
+    if mode not in {"exact", "current_palette"}:
+        return response(400, {"message": "Choose an exact rerun or a current-palette rerun"})
+    if mode == "current_palette" and not (
+        source_live.get("saved_material_library_id")
+        or source_live.get("generated_recipe_id")
+        or source_live.get("saved_holographic_recipe_id")
+    ):
+        return response(409, {"message": "This job used a one-off uploaded palette, so it has no current saved palette to apply"})
+
+    new_task_id, now = str(uuid.uuid4()), int(time.time())
+    replacements, new_input_keys = {}, []
+    try:
+        for index, source_key in enumerate(dict.fromkeys(str(key) for key in source_owner.get("input_keys") or [] if key), 1):
+            destination = rerun_input_destination(source_key, source_task_id, new_task_id, index)
+            s3.copy_object(Bucket=BUCKET, CopySource={"Bucket": BUCKET, "Key": source_key}, Key=destination)
+            replacements[source_key] = destination
+            new_input_keys.append(destination)
+        payload = replace_job_asset_keys(
+            json_value(source_live["payload"]), replacements, source_task_id, new_task_id,
+        )
+        payload["task_id"] = new_task_id
+        payload["user_id"] = owner
+        current_material_key = ""
+        current_recipe_key = ""
+        current_black_name = str(source_live.get("generated_black_setting_name") or "")
+        current_material_label = str(source_live.get("generated_material_name") or "")
+        if mode == "current_palette" and source_live.get("saved_material_library_id"):
+            material = owned_material(owner, str(source_live["saved_material_library_id"]))
+            if not material:
+                raise ValueError("The saved Material Library used by this job no longer exists")
+            current_material_key = f"jobs/{new_task_id}/inputs/material-{safe_name(material.get('original_name'), 'materials.clb')}"
+            s3.copy_object(Bucket=BUCKET, CopySource={"Bucket": BUCKET, "Key": material["s3_key"]}, Key=current_material_key)
+            payload["material_key"] = current_material_key
+            new_input_keys.append(current_material_key)
+        if mode == "current_palette" and source_live.get("saved_holographic_recipe_id"):
+            recipe = owned_recipe(owner, str(source_live["saved_holographic_recipe_id"]))
+            if not recipe:
+                raise ValueError("The saved Fauxlographic Palette used by this job no longer exists")
+            current_recipe_key = f"jobs/{new_task_id}/inputs/recipe-{safe_name(recipe.get('original_name'), 'recipe.json')}"
+            s3.copy_object(Bucket=BUCKET, CopySource={"Bucket": BUCKET, "Key": recipe["s3_key"]}, Key=current_recipe_key)
+            payload["recipe_key"] = current_recipe_key
+            new_input_keys.append(current_recipe_key)
+        elif mode == "current_palette" and source_live.get("generated_recipe_id"):
+            current_material_key, current_recipe_key, current_black_name, current_material_label = current_recipe_rerun_assets(
+                owner, source_live, payload, new_task_id,
+            )
+            payload["material_key"] = current_material_key
+            payload["recipe_key"] = current_recipe_key
+            payload["embedded_material_name"] = current_material_label
+            payload["embedded_black_setting_name"] = current_black_name
+            new_input_keys.extend((current_material_key, current_recipe_key))
+
+        history_sk = f"JOB#{now:010d}#{new_task_id}"
+        artifact_prefix = f"users/{owner}/jobs/{new_task_id}/"
+        history = {
+            "pk": f"USER#{owner}", "sk": history_sk, "task_id": new_task_id,
+            "job_type": history_job_type(source_history),
+            "source_name": str(source_history.get("source_name") or source_owner.get("source_name") or "Artwork"),
+            "material_name": str(source_history.get("material_name") or source_owner.get("material_name") or ""),
+            "image_preset": str(source_history.get("image_preset") or source_owner.get("image_preset") or ""),
+            "abstract_filter": str(source_history.get("abstract_filter") or source_owner.get("abstract_filter") or "none"),
+            "run_parameters": source_history.get("run_parameters") or {},
+            "created_at": now, "updated_at": now, "status": "pending",
+            "artifact_prefix": artifact_prefix, "input_keys": list(dict.fromkeys(new_input_keys)),
+            "thumbnail_key": replacements.get(str(source_owner.get("thumbnail_key") or ""), ""),
+            "rerun_of": source_task_id, "rerun_mode": mode, "expires_at": now + TTL_SECONDS,
+        }
+        owner_record = {
+            "pk": f"JOB#{new_task_id}", "sk": "OWNER", "user_id": owner,
+            "job_type": history["job_type"], "source_name": history["source_name"],
+            "material_name": history["material_name"], "image_preset": history["image_preset"],
+            "abstract_filter": history["abstract_filter"], "created_at": now, "updated_at": now,
+            "history_sk": history_sk, "status": "pending", "artifact_prefix": artifact_prefix,
+            "input_keys": history["input_keys"], "thumbnail_key": history["thumbnail_key"],
+            "rerun_of": source_task_id, "rerun_mode": mode, "expires_at": now + TTL_SECONDS,
+        }
+        runtime_item = {
+            **runtime_key(new_task_id), "task_id": new_task_id, "user_id": owner,
+            "status": "pending", "payload": dynamo_value(payload), "log_count": 0,
+            "created_at": now, "updated_at": now, "expires_at": now + TTL_SECONDS,
+            "rerun_of": source_task_id, "rerun_mode": mode,
+        }
+        for field in (
+            "saved_material_library_id", "generated_recipe_id", "saved_holographic_recipe_id",
+            "generated_material_name", "generated_black_setting_name", "generated_recipe_count",
+        ):
+            if source_live.get(field) is not None:
+                runtime_item[field] = source_live[field]
+        if current_material_key:
+            runtime_item["saved_material_key"] = current_material_key
+        if current_recipe_key:
+            runtime_item["saved_recipe_key"] = current_recipe_key
+        with table.batch_writer() as batch:
+            batch.put_item(Item=runtime_item)
+            batch.put_item(Item=history)
+            batch.put_item(Item=owner_record)
+            batch.put_item(Item=admin_job_index_item(event, history))
+        queue_message = {"task_id": new_task_id}
+        worker_type = raster_job_worker_type(payload.get("data"))
+        if worker_type:
+            queue_message["worker_type"] = worker_type
+        sqs.send_message(QueueUrl=QUEUE_URL, MessageBody=json.dumps(queue_message, separators=(",", ":")))
+    except Exception:
+        existing = table.get_item(
+            Key={"pk": f"JOB#{new_task_id}", "sk": "OWNER"}, ConsistentRead=True,
+        ).get("Item")
+        if existing:
+            delete_job_assets_and_records(new_task_id, owner, existing)
+        else:
+            listed = s3.list_objects_v2(Bucket=BUCKET, Prefix=f"jobs/{new_task_id}/")
+            keys = [{"Key": str(item["Key"])} for item in listed.get("Contents", [])]
+            if keys:
+                s3.delete_objects(Bucket=BUCKET, Delete={"Objects": keys, "Quiet": True})
+        raise
+    return response(202, {"task_id": new_task_id, "status": "pending", "rerun_mode": mode})
 
 
 def clean_depth_palette(data):
@@ -1408,6 +2215,23 @@ def delete_owned_item(event, kind, item_id):
             return response(400, {"message": "We couldn't safely delete this saved item, so it was left unchanged. Report the problem with the item name and your account email."})
         s3.delete_object(Bucket=BUCKET, Key=object_key)
     table.delete_item(Key=key)
+    if kind == "material":
+        preferences_key = {"pk": f"USER#{owner}", "sk": "PREFERENCES"}
+        preferences_item = table.get_item(Key=preferences_key, ConsistentRead=True).get("Item") or {}
+        preferences = dict(preferences_item.get("preferences") or {})
+        changed = False
+        for field in ("material_library_color_assignments", "processing_palette_role_assignments"):
+            assignments = dict(preferences.get(field) or {})
+            if item_id in assignments:
+                assignments.pop(item_id, None)
+                preferences[field] = assignments
+                changed = True
+        if changed:
+            table.put_item(Item={
+                **preferences_key,
+                "preferences": dynamo_value(clean_account_preferences(preferences)),
+                "updated_at": int(time.time()),
+            })
     return response(200, {"deleted": True})
 
 
@@ -1420,6 +2244,8 @@ def rename_material(event, library_id):
     name = str(data.get("name") or "").strip()
     if not name or len(name) > 160:
         raise ValueError("Material Library names must be between 1 and 160 characters")
+    source_type = laser_source_type(data.get("laser_source_type"))
+    motion_type = motion_system_type(data.get("motion_system_type"))
     source = s3.get_object(Bucket=BUCKET, Key=existing["s3_key"])["Body"].read(MAX_MATERIAL_BYTES + 1)
     if len(source) > MAX_MATERIAL_BYTES:
         raise ValueError(f"This Material Library exceeds the {MATERIAL_LIMIT_MB} limit. Export a smaller library from LightBurn and import it again.")
@@ -1437,13 +2263,17 @@ def rename_material(event, library_id):
     contents = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     summary = material_summary(contents)
     s3.put_object(Bucket=BUCKET, Key=existing["s3_key"], Body=contents, ContentType="application/xml")
-    intent = "hatch_palette" if existing.get("library_intent") == "hatch_palette" else "color_palette"
-    table.update_item(Key=key, UpdateExpression="SET #name=:name, material_name=:material, summary=:summary, updated_at=:now",
+    intent = material_library_intent(existing.get("library_intent"))
+    table.update_item(Key=key, UpdateExpression="SET #name=:name, material_name=:material, laser_source_type=:source_type, motion_system_type=:motion_type, summary=:summary, updated_at=:now",
                       ExpressionAttributeNames={"#name": "name"},
                       ExpressionAttributeValues={":name": name, ":material": material_name,
+                                                 ":source_type": source_type,
+                                                 ":motion_type": motion_type,
                                                  ":summary": dynamo_value(summary), ":now": int(time.time())})
     return response(200, {"name": name, "material_name": material_name,
-                          "library_intent": intent, "summary": public_library_summary(summary)})
+                          "library_intent": intent, "laser_source_type": source_type,
+                          "motion_system_type": motion_type,
+                          "summary": public_library_summary(summary)})
 
 
 def single_palette_material(root, context="Palette"):
@@ -2027,8 +2857,9 @@ def delete_selected_palette_settings(owner, selections):
         preferences_item = table.get_item(Key=preferences_key, ConsistentRead=True).get("Item") or {}
         preferences = dict(preferences_item.get("preferences") or {})
         assignments = dict(preferences.get("material_library_color_assignments") or {})
+        processing_assignments = dict(preferences.get("processing_palette_role_assignments") or {})
         changed = False
-        for library_id, _library, _contents, _summary, removed_names in material_updates:
+        for library_id, _library, _contents, summary, removed_names in material_updates:
             mapping = dict(assignments.get(library_id) or {})
             cleaned = {color: name for color, name in mapping.items() if str(name).strip().casefold() not in removed_names}
             if cleaned != mapping:
@@ -2037,8 +2868,38 @@ def delete_selected_palette_settings(owner, selections):
                     assignments[library_id] = cleaned
                 else:
                     assignments.pop(library_id, None)
+            role_mapping = dict(processing_assignments.get(library_id) or {})
+            material_roles = role_mapping.get("materials")
+            if isinstance(material_roles, dict):
+                remaining_by_material = {}
+                for entry in summary.get("entries") or []:
+                    material = str(entry.get("material") or "")
+                    scope = remaining_by_material.setdefault(material, {"refs": set(), "names": set()})
+                    if entry.get("entry_ref"):
+                        scope["refs"].add(str(entry["entry_ref"]))
+                    scope["names"].add(str(entry.get("description") or "").strip().casefold())
+                cleaned_materials = {}
+                for material, roles in material_roles.items():
+                    scope = remaining_by_material.get(str(material), {"refs": set(), "names": set()})
+                    cleaned_materials[str(material)] = {
+                        role: ("" if value and (
+                            (str(value).startswith("setting:") and str(value) not in scope["refs"])
+                            or (not str(value).startswith("setting:") and str(value).strip().casefold() not in scope["names"])
+                        ) else value)
+                        for role, value in (roles.items() if isinstance(roles, dict) else [])
+                    }
+                cleaned_roles = {"materials": cleaned_materials}
+            else:
+                cleaned_roles = {
+                    role: ("" if str(name).strip().casefold() in removed_names else name)
+                    for role, name in role_mapping.items()
+                }
+            if cleaned_roles != role_mapping:
+                changed = True
+                processing_assignments[library_id] = cleaned_roles
         if changed:
             preferences["material_library_color_assignments"] = assignments
+            preferences["processing_palette_role_assignments"] = processing_assignments
             table.put_item(Item={
                 **preferences_key, "preferences": dynamo_value(clean_account_preferences(preferences)),
                 "updated_at": now,
@@ -2325,6 +3186,8 @@ def create_holographic_calibration(event, guest=False, upload_task_id=""):
     else:
         library = owned_material(owner, library_id)
         if not library: return response(404, {"message":"Choose a saved Material Library"})
+        if library.get("library_intent") == "processing_palette":
+            raise ValueError("Processing Palettes cannot be used for Fauxlographic calibration grids")
         contents = s3.get_object(Bucket=BUCKET, Key=library["s3_key"])["Body"].read(MAX_MATERIAL_BYTES + 1)
     try:
         entry_id = int(data.get("entry_id"))
@@ -2486,6 +3349,25 @@ def color_refinement_center(cell, parameter):
     return value
 
 
+def color_discovery_cell_snapshot(metadata, cell):
+    """Resolve legacy per-cell settings or a compact preset cell override."""
+    snapshot = cell.get("laser_settings") if isinstance(cell, dict) else None
+    if isinstance(snapshot, dict):
+        return snapshot
+    base = metadata.get("material_laser_settings") if isinstance(metadata, dict) else None
+    if not isinstance(base, dict):
+        raise ValueError("The selected Color Discovery cell has no saved LightBurn setting")
+    snapshot = deepcopy(base)
+    settings = snapshot.setdefault("settings", {})
+    overrides = cell.get("overrides") if isinstance(cell, dict) else None
+    for parameter, value in (overrides or {}).items():
+        definition = COLOR_DISCOVERY_PARAMETERS.get(str(parameter))
+        if definition:
+            settings[definition[0]] = math.floor(float(value)) if definition[4] else value
+    validate_lightburn_setting_snapshot(snapshot)
+    return snapshot
+
+
 def color_refinement_step(metadata, parameter):
     if parameter == metadata.get("x_parameter"):
         values = metadata.get("x_values") or []
@@ -2504,6 +3386,82 @@ def color_grid_layout(width_mm, length_mm, maximum_cells=29):
                   if rows * columns <= maximum_cells]
     _count, cell_mm, rows, columns = max(candidates, key=lambda item: (item[0], item[1]))
     return rows, columns, cell_mm
+
+
+COLOR_LBMT_CELL_GAP_MM = 1.0
+COLOR_LBMT_MATRIX_SCALE = 0.9
+COLOR_LBMT_VERTICAL_TEXT_ALLOWANCE_MM = 10.0
+
+
+def color_lbmt_layout(data, width_mm, length_mm):
+    """Bound work independently of the project format's layer limit."""
+    try:
+        rows, columns = float(data.get("rows", 10)), float(data.get("columns", 10))
+        width_mm, length_mm = float(width_mm), float(length_mm)
+        if not all(math.isfinite(v) for v in (rows, columns, width_mm, length_mm)):
+            raise ValueError()
+        if rows != int(rows) or columns != int(columns) or not (2 <= rows <= 40 and 2 <= columns <= 40):
+            raise ValueError()
+        if rows * columns > 800 or width_mm <= 0 or length_mm <= 0:
+            raise ValueError()
+        rows, columns = int(rows), int(columns)
+        matrix_width = width_mm * COLOR_LBMT_MATRIX_SCALE
+        matrix_height = length_mm * COLOR_LBMT_MATRIX_SCALE - COLOR_LBMT_VERTICAL_TEXT_ALLOWANCE_MM
+        usable_width = matrix_width - (columns - 1) * COLOR_LBMT_CELL_GAP_MM
+        usable_height = matrix_height - (rows - 1) * COLOR_LBMT_CELL_GAP_MM
+        if usable_width <= 0 or usable_height <= 0:
+            raise ValueError()
+        return rows, columns, usable_width / columns, usable_height / rows
+    except (ValueError, TypeError, OverflowError) as error:
+        raise ValueError("Material Test presets need 2–40 rows and columns and at most 800 cells. The requested grid must also have room for LightBurn's 1 mm gaps between cells.") from error
+
+
+def color_lbmt_axis(parameter, low, high, count):
+    # Only enum mappings verified from exported LightBurn presets are enabled.
+    mapping = {"speed": 0, "max_power": 1, "interval": 2, "frequency": 4}
+    if parameter not in mapping:
+        raise ValueError("Material Test preset export currently supports Speed, Maximum power, Fill interval, and Frequency axes. Choose one of these or use .lbrn2.")
+    low, high = float(low), float(high)
+    minimum, maximum = COLOR_DISCOVERY_PARAMETERS[parameter][2:4]
+    if not all(math.isfinite(v) and minimum <= v <= maximum for v in (low, high)) or low > high:
+        raise ValueError("Material Test sweep bounds must be finite, in the supported parameter range, and minimum must not exceed maximum.")
+    # Do not floor individual values as the .lbrn2 generator does. LightBurn
+    # interpolates native sweeps. Frequency bounds in .lbmt use kHz, unlike cuts.
+    values = [low + (high-low)*i/(count-1) for i in range(count)]
+    values[0], values[-1] = low, high
+    return COLOR_DISCOVERY_PARAMETERS[parameter][0], values, mapping[parameter]
+
+
+def color_lbmt_cut(cut, cut_mode=None):
+    cut_types = {"fill":"Scan", "line":"Cut", "offset_fill":"Offset"}
+    if cut_mode is not None and cut_mode not in cut_types:
+        raise ValueError("Choose Fill, Line, or Offset Fill for the Material Test preset cut mode.")
+    cut_type = cut_types.get(cut_mode, cut.get("type"))
+    if cut_type not in ("Scan", "Cut", "Offset"):
+        raise ValueError("Material Test preset export needs a Line, Fill, or Offset Fill setting. Choose a cut mode or use .lbrn2.")
+    result = {"type": cut_type}
+    for child in cut:
+        if child.tag in ("LinkPath", "index", "name"):
+            continue
+        # A native Material Test preset has one material operation. When the
+        # user explicitly chooses that operation, use the entry's top-level
+        # values and deliberately omit any additional LightBurn sublayers.
+        if child.tag == "SubLayer" and cut_mode is not None:
+            continue
+        if len(child) or "Value" not in child.attrib:
+            raise ValueError("This setting contains nested or unsupported LightBurn data. For .lbmt export choose a single-layer setting, or use .lbrn2.")
+        value = child.get("Value")
+        if value.lower() in ("true", "false"):
+            result[child.tag] = value.lower() == "true"
+        else:
+            try:
+                number = float(value)
+                if not math.isfinite(number):
+                    raise ValueError("Material Test settings must contain finite numeric values.")
+                result[child.tag] = int(number) if number.is_integer() else number
+            except ValueError:
+                raise ValueError(f"Material Test cannot export setting field '{child.tag}'. Choose another setting or use .lbrn2.")
+    return result
 
 
 def create_color_discovery_grid(event, guest=False, upload_task_id=""):
@@ -2576,6 +3534,9 @@ def create_color_discovery_grid(event, guest=False, upload_task_id=""):
             "y_low":y_center-y_step, "y_high":y_center+y_step,
             "grid_width_mm":refinement_metadata.get("requested_grid_width_mm") or refinement_metadata.get("grid_width_mm") or 100,
             "grid_length_mm":refinement_metadata.get("requested_grid_length_mm") or refinement_metadata.get("grid_height_mm") or 100,
+            "output_format":refinement_metadata.get("output_format", "lbrn2"),
+            "rows":refinement_metadata.get("rows", 10), "columns":refinement_metadata.get("columns", 10),
+            "cut_mode":refinement_metadata.get("cut_mode", "fill"),
         }
         override_names = (("refine_x_low","x_low"),("refine_x_high","x_high"),("refine_y_low","y_low"),("refine_y_high","y_high"))
         for request_name, axis_name in override_names:
@@ -2590,6 +3551,11 @@ def create_color_discovery_grid(event, guest=False, upload_task_id=""):
     library_id = str(data.get("library_id") or "")
     library = owned_material(owner, library_id) if library_id and not guest else None
     if not library and contents is None and not refinement: return response(404, {"message":"Choose a saved or uploaded Material Library"})
+    if library and library.get("library_intent") == "processing_palette":
+        raise ValueError("Processing Palettes cannot be used for Color Discovery grids")
+    output_format = str(data.get("output_format") or "lbrn2")
+    if output_format not in ("lbrn2", "lbmt"):
+        raise ValueError("Choose .lbrn2 or .lbmt as the Color Discovery output format.")
     try:
         entry_id = int(data.get("entry_id")); width_mm = max(40,min(500,float(data.get("grid_width_mm",100))))
         length_mm = max(40,min(500,float(data.get("grid_length_mm",100))))
@@ -2605,10 +3571,17 @@ def create_color_discovery_grid(event, guest=False, upload_task_id=""):
             "A Color Discovery grid value could not be read. Review the selected LightBurn setting, "
             "grid dimensions, and X- and Y-axis sweep bounds, then generate the grid again."
         ) from error
+    cell_width, cell_height = cell_mm, cell_mm
+    if output_format == "lbmt":
+        rows, columns, cell_width, cell_height = color_lbmt_layout(data, width_mm, length_mm)
+        x_field, x_values, x_enum = color_lbmt_axis(x_parameter, data.get("x_low"), data.get("x_high"), columns)
+        y_field, y_values, y_enum = color_lbmt_axis(y_parameter, data.get("y_low"), data.get("y_high"), rows)
+        # Photo coordinates count rows downward; LightBurn's Y sweep grows upward.
+        y_values.reverse()
     if refinement:
         source_material = ET.Element("Material", {"Name":str(refinement_metadata.get("material") or "")})
         source_entry = ET.Element("Entry", {"Desc":str(refinement_metadata.get("setting_description") or "")})
-        source_cut = lightburn_snapshot_element(refinement_cell.get("laser_settings"))
+        source_cut = lightburn_snapshot_element(color_discovery_cell_snapshot(refinement_metadata, refinement_cell))
         label_options = refinement_metadata.get("label_options") or []
         requested_label_id = body_json(event).get("label_entry_id")
         if requested_label_id in (None, ""):
@@ -2640,6 +3613,8 @@ def create_color_discovery_grid(event, guest=False, upload_task_id=""):
             entries,source_material,source_cut,data.get("label_entry_id"),
         )
     if source_cut is None: raise ValueError("The selected Material Library entry has no LightBurn setting")
+    cut_mode = str(data.get("cut_mode") or "fill") if output_format == "lbmt" else None
+    lbmt_material_cut = color_lbmt_cut(source_cut, cut_mode) if output_format == "lbmt" else None
     grid_id,now,top_mm=(upload_task_id if guest and upload_task_id and not refinement else str(uuid.uuid4())),int(time.time()),4.0
     project=ET.Element("LightBurnProject",{"AppVersion":"2.1.04","FormatVersion":"1","MaterialHeight":"0","MirrorX":"False","MirrorY":"True","AskForSendName":"True"})
     add_lightburn_safe_optimization_prefs(project)
@@ -2650,10 +3625,14 @@ def create_color_discovery_grid(event, guest=False, upload_task_id=""):
     label_name.set("Value","Grid ID"); label_layer.set("type","Scan"); project.append(label_layer)
     grid_label=f"COLOR GRID {grid_id[:8]}"; label_height=2.1; label_width=len(grid_label)*label_height*.6
     title=ET.Element("Shape",{"Type":"Text","ShapeID":"0","CutIndex":"0","Font":"Arial,-1,100,5,50,0,0,0,0,0","Str":grid_label,"H":f"{label_height:g}","LS":"0","LnS":"0","Ah":"0","Av":"1","Weld":"1","HasBackupPath":"0"})
-    ET.SubElement(title,"XForm").text=f"1 0 0 1 {max(0,(columns*cell_mm-label_width)/2):g} {top_mm/2:g}"; project.append(title); cells=[]
+    ET.SubElement(title,"XForm").text=f"1 0 0 1 {max(0,(columns*cell_mm-label_width)/2):g} {top_mm/2:g}"; project.append(title); cells=[]; material_laser_settings=None
     for row,y_value in enumerate(y_values):
         for column,x_value in enumerate(x_values):
             index=row*columns+column+1; layer=deepcopy(source_cut)
+            if lbmt_material_cut is not None:
+                layer.set("type", lbmt_material_cut["type"])
+                for sublayer in layer.findall("./SubLayer"):
+                    layer.remove(sublayer)
             # Discovery cells must be independent settings. Retaining the
             # Material Library LinkPath lets LightBurn resolve the base entry
             # over the interpolated values embedded below.
@@ -2662,7 +3641,9 @@ def create_color_discovery_grid(event, guest=False, upload_task_id=""):
             for field,value in ((x_field,x_value),(y_field,y_value)):
                 node=layer.find(f"./{field}")
                 if node is None: node=ET.SubElement(layer,field)
-                node.set("Value",f"{value:g}")
+                node.set("Value",repr(value) if output_format == "lbmt" else f"{value:g}")
+            if output_format == "lbmt" and material_laser_settings is None:
+                material_laser_settings = lightburn_setting_snapshot(layer)
             index_node=layer.find("./index")
             if index_node is None: index_node=ET.SubElement(layer,"index")
             index_node.set("Value",str(index)); name_node=layer.find("./name")
@@ -2672,7 +3653,10 @@ def create_color_discovery_grid(event, guest=False, upload_task_id=""):
             if min_node is not None and max_node is not None and float(min_node.get("Value",0))>float(max_node.get("Value",100)): raise ValueError("This sweep creates a cell whose minimum power exceeds maximum power")
             project.append(layer); shape=ET.Element("Shape",{"Type":"Rect","ShapeID":str(index),"CutIndex":str(index),"W":f"{cell_mm:g}","H":f"{cell_mm:g}","Cr":"0"})
             ET.SubElement(shape,"XForm").text=f"1 0 0 1 {(column+.5)*cell_mm:g} {top_mm+(row+.5)*cell_mm:g}"; project.append(shape)
-            cells.append({"index":index,"row":row+1,"column":column+1,"overrides":{x_parameter:x_value,y_parameter:y_value},"laser_settings":lightburn_setting_snapshot(layer)})
+            cell = {"index":index,"row":row+1,"column":column+1,"overrides":{x_parameter:x_value,y_parameter:y_value}}
+            if output_format != "lbmt":
+                cell["laser_settings"] = lightburn_setting_snapshot(layer)
+            cells.append(cell)
     metadata={"kind":"color_discovery_grid","schema_version":1,"grid_id":grid_id,"columns":columns,"rows":rows,"cell_size_mm":cell_mm,
               "grid_width_mm":columns*cell_mm,"grid_height_mm":rows*cell_mm,"requested_grid_width_mm":width_mm,"requested_grid_length_mm":length_mm,
               "top_label_band_mm":top_mm,"x_parameter":x_parameter,"y_parameter":y_parameter,"x_values":x_values,"y_values":y_values,"cells":cells,
@@ -2680,8 +3664,39 @@ def create_color_discovery_grid(event, guest=False, upload_task_id=""):
               "label_entry_id":label_entry_id,"label_options":label_options,
               "label_laser_settings":lightburn_setting_snapshot(label_layer),
               "refinement":refinement}
-    prefix=(f"jobs/{grid_id}/outputs/" if guest else f"users/{owner}/color-discovery/{grid_id}/"); project_key=f"{prefix}color_discovery_{grid_id}.lbrn2"; metadata_key=f"{prefix}color_discovery_{grid_id}.json"
-    for key,body,content_type in ((project_key,ET.tostring(project,encoding="utf-8",xml_declaration=True),"application/octet-stream"),(metadata_key,json.dumps(metadata,indent=2).encode(),"application/json")):
+    project_body = ET.tostring(project,encoding="utf-8",xml_declaration=True)
+    metadata["output_format"] = output_format
+    if output_format == "lbmt":
+        material_cut, text_cut = lbmt_material_cut, color_lbmt_cut(label_cut)
+        material_cut.update(index=0, name="Discovery")
+        text_cut.update(index=1, name="Labels")
+        # Keep the user's label laser values available for the optional border,
+        # but default that operation to disabled in LightBurn.
+        border_cut = {**text_cut, "index": 2, "name": "Border", "doOutput": False}
+        x_scale = 1000 if x_parameter == "frequency" else 1
+        y_scale = 1000 if y_parameter == "frequency" else 1
+        preset = {"MaterialCut": material_cut, "TextCut": text_cut, "BorderCut": border_cut,
+                  "XCount": columns, "YCount": rows, "XSize": cell_width, "YSize": cell_height,
+                  "XParam": x_enum, "YParam": y_enum,
+                  "XMin": min(x_values)/x_scale, "XMax": max(x_values)/x_scale,
+                  "YMin": min(y_values)/y_scale, "YMax": max(y_values)/y_scale,
+                  "XCenter": width_mm/2, "YCenter": length_mm/2}
+        project_body = json.dumps({f"Rasterizer {grid_id[:8]}": preset}, indent=2).encode()
+        metadata.update(cell_width_mm=cell_width, cell_height_mm=cell_height,
+                        cell_gap_mm=COLOR_LBMT_CELL_GAP_MM, cell_size_mm=None,
+                        matrix_scale=COLOR_LBMT_MATRIX_SCALE,
+                        material_laser_settings=material_laser_settings,
+                        grid_width_mm=width_mm*COLOR_LBMT_MATRIX_SCALE,
+                        grid_height_mm=length_mm*COLOR_LBMT_MATRIX_SCALE-COLOR_LBMT_VERTICAL_TEXT_ALLOWANCE_MM,
+                        top_label_band_mm=0,
+                        cut_mode=cut_mode,
+                        row_order="top_to_bottom", interpolation="linear; LightBurn/controller may round values",
+                        label_laser_settings=lightburn_setting_snapshot(label_cut))
+    # DynamoDB items have a 400 KiB limit. Leave room for keys, types and record fields.
+    if output_format == "lbmt" and len(json.dumps(metadata).encode()) > 300000:
+        raise ValueError("This grid's calibration metadata is too large to save. Reduce the row or column count and generate it again.")
+    prefix=(f"jobs/{grid_id}/outputs/" if guest else f"users/{owner}/color-discovery/{grid_id}/"); project_key=f"{prefix}color_discovery_{grid_id}.{output_format}"; metadata_key=f"{prefix}color_discovery_{grid_id}.json"
+    for key,body,content_type in ((project_key,project_body,"application/octet-stream"),(metadata_key,json.dumps(metadata,indent=2).encode(),"application/json")):
         put_options={"Bucket":BUCKET,"Key":key,"Body":body,"ContentType":content_type,"ContentDisposition":f'attachment; filename="{key.rsplit("/",1)[-1]}"'}
         if guest: put_options["Tagging"]="mopa-retention=guest"
         s3.put_object(**put_options)
@@ -2691,7 +3706,7 @@ def create_color_discovery_grid(event, guest=False, upload_task_id=""):
     elif guest:
         table.put_item(Item={**runtime_key(grid_id),"task_id":grid_id,"status":"completed","guest":True,"guest_access_capability":refinement_record["guest_access_capability"],"guest_access_expires_at":now+GUEST_JOB_SECONDS,"metadata":dynamo_value(metadata),"artifact_keys":artifact_keys,"created_at":now,"updated_at":now,"expires_at":now+GUEST_JOB_SECONDS})
     else:
-        table.put_item(Item={"pk":f"USER#{owner}","sk":f"COLORDISCOVERY#{grid_id}","grid_id":grid_id,"metadata":dynamo_value(metadata),"artifact_keys":artifact_keys,"created_at":now,"updated_at":now,"expires_at":now+TTL_SECONDS})
+        table.put_item(Item={"pk":f"USER#{owner}","sk":f"COLORDISCOVERY#{grid_id}","grid_id":grid_id,"metadata":dynamo_value(metadata),"artifact_keys":artifact_keys,"created_at":now,"updated_at":now})
     downloads={name:s3.generate_presigned_url("get_object",Params={"Bucket":BUCKET,"Key":key,"ResponseContentDisposition":f'attachment; filename="{key.rsplit("/",1)[-1]}"'},ExpiresIn=900) for name,key in (("lightburn",project_key),("metadata",metadata_key))}
     return response(201,{"grid_id":grid_id,"metadata":metadata,"downloads":downloads})
 
@@ -2721,6 +3736,12 @@ def get_color_discovery_grid(event, grid_reference, guest=False):
         ).get("Item")
     if not item:
         return response(404, {"message":"Color Discovery grid not found or expired"})
+    if not guest and "expires_at" in item:
+        table.update_item(
+            Key={"pk":item["pk"], "sk":item["sk"]},
+            UpdateExpression="REMOVE expires_at",
+        )
+        item.pop("expires_at", None)
     grid_id = str(item.get("grid_id") or str(item.get("sk") or "").removeprefix("COLORDISCOVERY#"))
     artifacts = item.get("artifact_keys") if isinstance(item.get("artifact_keys"), dict) else {}
     downloads = {}
@@ -2740,21 +3761,65 @@ def get_color_discovery_grid(event, grid_reference, guest=False):
 
 
 def list_color_discovery_grids(event):
-    owner, now, grids = user_id(event), int(time.time()), []
-    for item in user_items(owner, "COLORDISCOVERY#", limit=50):
-        if int(item.get("expires_at") or 0) <= now:
-            continue
+    owner, grids, items, start_key = user_id(event), [], [], None
+    while True:
+        options = {
+            "KeyConditionExpression": Key("pk").eq(f"USER#{owner}") & Key("sk").begins_with("COLORDISCOVERY#"),
+            "ScanIndexForward": False,
+        }
+        if start_key:
+            options["ExclusiveStartKey"] = start_key
+        page = table.query(**options)
+        items.extend(page.get("Items", []))
+        start_key = page.get("LastEvaluatedKey")
+        if not start_key:
+            break
+    for item in items:
+        if "expires_at" in item:
+            table.update_item(
+                Key={"pk":item["pk"], "sk":item["sk"]},
+                UpdateExpression="REMOVE expires_at",
+            )
+            item.pop("expires_at", None)
         grid_id = str(item.get("grid_id") or str(item.get("sk") or "").removeprefix("COLORDISCOVERY#"))
         metadata = json_value(item.get("metadata") or {})
+        refinement = metadata.get("refinement") if isinstance(metadata.get("refinement"), dict) else {}
         grids.append({
             "grid_id":grid_id, "short_id":grid_id[:8],
             "created_at":int(item.get("created_at") or 0),
             "material":str(metadata.get("material") or ""),
             "setting_description":str(metadata.get("setting_description") or ""),
             "cell_count":len(metadata.get("cells") or []),
+            "output_format":str(metadata.get("output_format") or "lbrn2"),
+            "parent_grid_id":str(refinement.get("grid_id") or ""),
+            "parent_cell_index":int(refinement.get("cell_index") or 0),
         })
     grids.sort(key=lambda item:item["created_at"], reverse=True)
     return response(200, {"grids":grids})
+
+
+def delete_color_discovery_grid(event, grid_id):
+    owner = user_id(event)
+    try:
+        grid_id = str(uuid.UUID(str(grid_id or "")))
+    except ValueError as error:
+        raise ValueError("Choose a valid saved Color Discovery grid") from error
+    key = {"pk":f"USER#{owner}", "sk":f"COLORDISCOVERY#{grid_id}"}
+    item = table.get_item(Key=key, ConsistentRead=True).get("Item")
+    if not item:
+        return response(404, {"message":"Color Discovery grid not found"})
+    expected_prefix = f"users/{owner}/color-discovery/{grid_id}/"
+    artifact_keys = item.get("artifact_keys") if isinstance(item.get("artifact_keys"), dict) else {}
+    object_keys = sorted({str(value) for value in artifact_keys.values() if value})
+    if any(not object_key.startswith(expected_prefix) for object_key in object_keys):
+        return response(400, {"message":"We couldn't safely delete this Color Discovery grid, so it was left unchanged. Report the grid ID."})
+    if object_keys:
+        s3.delete_objects(
+            Bucket=BUCKET,
+            Delete={"Objects":[{"Key":object_key} for object_key in object_keys], "Quiet":True},
+        )
+    table.delete_item(Key=key)
+    return response(200, {"deleted_grid_id":grid_id})
 
 
 def save_color_discovery_palette(event):
@@ -2798,7 +3863,7 @@ def save_color_discovery_palette(event):
     for cell,color,palette_index in selected:
         description,official_hex=PALETTE[palette_index]
         entry=ET.SubElement(material,"Entry",{"Thickness":"-1.0000","Desc":description,"NoThickTitle":f"{description} {color}"})
-        cut=lightburn_snapshot_element(cell.get("laser_settings")); index_node=cut.find("./index")
+        cut=lightburn_snapshot_element(color_discovery_cell_snapshot(metadata, cell)); index_node=cut.find("./index")
         if index_node is None: index_node=ET.SubElement(cut,"index")
         index_node.set("Value",str(palette_index)); name_node=cut.find("./name")
         if name_node is None: name_node=ET.SubElement(cut,"name")
@@ -2992,6 +4057,11 @@ def import_upload(event):
     extension = os.path.splitext(filename)[1].lower()
     if kind not in extensions or extension not in extensions[kind]:
         raise ValueError("Choose a supported Material Library or Fauxlographic Palette file")
+    target_id = str(data.get("target_library_id") or "")
+    if target_id:
+        target = owned_material(owner, target_id)
+        if kind != "material" or not target or (target.get("library_intent") or "color_palette") != "color_palette":
+            raise ValueError("Choose an existing Color palette for these swatches.")
     import_id, token = str(uuid.uuid4()), secrets.token_urlsafe(32)
     digest, now = token_hash(token), int(time.time())
     key = f"imports/{owner}/{import_id}/{filename}"
@@ -3011,11 +4081,14 @@ def import_upload(event):
         "kind": kind, "filename": filename, "s3_key": key, "capability": digest,
         "display_name": str(data.get("name") or os.path.splitext(filename)[0]).strip()[:160],
         "material_name": material_name,
+        "target_library_id": target_id,
         "base_setting_id": data.get("base_setting_id"),
         "hatch_operation": str(data.get("hatch_operation") or "setting"),
         "start_angle": str(data.get("start_angle", "0")), "angular_span": str(data.get("angular_span", "180")),
         "first_interval": str(data.get("first_interval", "0.1")), "last_interval": str(data.get("last_interval", "0.1")),
-        "library_intent": "hatch_palette" if data.get("library_intent") == "hatch_palette" else "color_palette",
+        "library_intent": material_library_intent(data.get("library_intent")),
+        "laser_source_type": laser_source_type(data.get("laser_source_type")),
+        "motion_system_type": motion_system_type(data.get("motion_system_type")),
         "created_at": now, "expires_at": now + 900,
     })
     return response(201, {"import_id": import_id, "upload_token": token,
@@ -3034,7 +4107,56 @@ def effective_lightburn_settings(setting):
     return values
 
 
+def lightburn_entry_path(material_name, entry):
+    """Recover nested LightBurn library categories without mistaking thickness for a category."""
+    setting = entry.find("./CutSetting")
+    path_node = None
+    if setting is not None:
+        path_node = setting.find("./LinkPath")
+        if path_node is None:
+            path_node = setting.find("./linkPath")
+    raw_path = str(path_node.get("Value") if path_node is not None else "").strip()
+    parts = [part.strip() for part in raw_path.replace("\\", "/").split("/") if part.strip()]
+    if len(parts) < 3 or parts[0].casefold() != str(material_name or "").strip().casefold():
+        return [], raw_path
+    middle = parts[1:-1]
+    if len(middle) == 1:
+        thickness = middle[0].casefold().removesuffix("mm").strip()
+        try:
+            float(thickness)
+            return [], raw_path
+        except ValueError:
+            pass
+    return middle, raw_path
+
+
+def lightburn_entry_ref(material_name, entry, description, occurrence=1):
+    path, raw_path = lightburn_entry_path(material_name, entry)
+    thickness = str(entry.get("Thickness") or "").strip()
+    path_parts = [part.strip() for part in raw_path.replace("\\", "/").split("/") if part.strip()]
+    if path_parts and path_parts[0].casefold() == str(material_name or "").strip().casefold():
+        path_parts = path_parts[1:]
+    identity = "/".join(path_parts) or "/".join([*path, thickness, str(description or "")])
+    digest = hashlib.sha256(f"{identity}\n{occurrence}".encode("utf-8")).hexdigest()[:24]
+    return f"setting:{digest}"
+
+
 def material_summary(contents):
+    def summarized_sub_layers(setting):
+        layers = []
+        if setting is None:
+            return layers
+        for child in setting.findall("./SubLayer"):
+            layer = {
+                "type": str(child.get("type") or "Setting"),
+                "settings": effective_lightburn_settings(child),
+            }
+            nested = summarized_sub_layers(child)
+            if nested:
+                layer["sub_layers"] = nested
+            layers.append(layer)
+        return layers
+
     root = ET.fromstring(contents)
     if root.tag != "LightBurnLibrary":
         raise ValueError("The file is not a LightBurn Material Library")
@@ -3043,31 +4165,47 @@ def material_summary(contents):
         if not populated_materials:
             raise ValueError("The selected material needs at least one laser setting entry. Choose a material with settings or add a setting in LightBurn, then import the library again.")
         raise ValueError("Palette must contain settings for exactly one material")
-    entries, names, description_issues = [], [], []
+    entries, names, logical_names, description_issues = [], [], [], []
     for material in root.findall(".//Material"):
         material_name = str(material.get("name") or "").strip()
         if material_name and material_name not in names: names.append(material_name)
         material_label = material_name or "(unnamed material)"
         descriptions = {}
+        identity_occurrences = {}
         for entry_number, entry in enumerate(material.findall("./Entry"), start=1):
             description = str(entry.get("Desc") or "").strip()
             normalized = description.casefold()
+            material_path, raw_path = lightburn_entry_path(material_name, entry)
+            logical_material = " / ".join(material_path) or material_name
+            logical_key = logical_material.casefold()
+            if logical_material and logical_material not in logical_names:
+                logical_names.append(logical_material)
+            description_key = (logical_key, normalized)
             if not description:
                 description_issues.append(
-                    f"Material '{material_label}' entry {entry_number} has no Description"
+                    f"Material '{logical_material or material_label}' entry {entry_number} has no Description"
                 )
-            elif normalized in descriptions:
+            elif description_key in descriptions:
                 description_issues.append(
-                    f"Material '{material_label}' entries {descriptions[normalized]} and "
+                    f"Material '{logical_material or material_label}' entries {descriptions[description_key]} and "
                     f"{entry_number} both use Description '{description}'"
                 )
             else:
-                descriptions[normalized] = entry_number
+                descriptions[description_key] = entry_number
             setting = entry.find("./CutSetting")
             values = effective_lightburn_settings(setting)
-            entries.append({"material": material_name, "description": description,
+            identity = raw_path or "/".join([material_name, logical_material, str(entry.get("Thickness") or ""), description])
+            identity_occurrences[identity] = identity_occurrences.get(identity, 0) + 1
+            entries.append({"material": logical_material, "library_material": material_name,
+                            "material_path": material_path, "thickness": str(entry.get("Thickness") or ""),
+                            "description": description,
                             "type": str(setting.get("type") if setting is not None else "Setting"),
-                            "entry_id": len(entries), "settings": values})
+                            "entry_id": len(entries),
+                            "entry_ref": lightburn_entry_ref(
+                                material_name, entry, description, identity_occurrences[identity]
+                            ),
+                            "settings": values,
+                            "sub_layers": summarized_sub_layers(setting)})
     if description_issues:
         shown = description_issues[:10]
         suffix = f"; plus {len(description_issues) - len(shown)} more issue(s)" if len(description_issues) > len(shown) else ""
@@ -3077,7 +4215,8 @@ def material_summary(contents):
         )
     if not entries or len(entries) > 500:
         raise ValueError("Material Library must contain between 1 and 500 settings")
-    return {"entry_count": len(entries), "material_names": names, "entries": entries}
+    return {"entry_count": len(entries), "material_names": names,
+            "logical_material_names": logical_names, "entries": entries}
 
 
 def normalize_imported_material_descriptions(contents):
@@ -3085,9 +4224,13 @@ def normalize_imported_material_descriptions(contents):
     root = ET.fromstring(contents)
     adjustments = []
     for material in root.findall("./Material"):
-        used = set()
-        next_suffix = {}
+        used_by_material = {}
+        next_suffix_by_material = {}
         for entry_number, entry in enumerate(material.findall("./Entry"), start=1):
+            material_path, _raw_path = lightburn_entry_path(material.get("name"), entry)
+            scope = tuple(part.casefold() for part in material_path)
+            used = used_by_material.setdefault(scope, set())
+            next_suffix = next_suffix_by_material.setdefault(scope, {})
             original = str(entry.get("Desc") or "").strip()
             base = original or "Unnamed setting"
             description = base
@@ -3114,6 +4257,7 @@ def normalize_imported_material_descriptions(contents):
                 name.set("Value", description)
             adjustments.append({
                 "entry": entry_number,
+                "material": " / ".join(material_path) or str(material.get("name") or ""),
                 "from": original,
                 "to": description,
             })
@@ -3204,6 +4348,37 @@ def hatch_palette_contents(material_name, base_entry=None, base_settings=None, b
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
+def append_imported_swatches(owner, target_id, contents):
+    library = owned_material(owner, target_id)
+    if not library or (library.get("library_intent") or "color_palette") != "color_palette":
+        raise ValueError("The destination Color palette is no longer available. Refresh the Vault and choose a Color palette.")
+    stored = s3.get_object(Bucket=BUCKET, Key=library["s3_key"])
+    original = stored["Body"].read(MAX_MATERIAL_BYTES + 1)
+    if len(original) > MAX_MATERIAL_BYTES:
+        raise ValueError("The destination palette exceeds the import size limit.")
+    root = ET.fromstring(original)
+    destination, material_name = single_palette_material(root, "Destination palette")
+    incoming, _ = single_palette_material(ET.fromstring(contents), "Imported swatches")
+    entries = incoming.findall("./Entry")
+    if not 1 <= len(entries) <= 100:
+        raise ValueError("Import between 1 and 100 swatches at a time.")
+    destination.extend(deepcopy(entries))
+    validate_library_descriptions(root)
+    updated = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    if len(updated) > MAX_MATERIAL_BYTES:
+        raise ValueError("These swatches would exceed the palette size limit. Import fewer settings.")
+    summary = material_summary(updated)
+    # Do not overwrite edits made after this read. No automatic retry on conflict.
+    s3.put_object(Bucket=BUCKET, Key=library["s3_key"], Body=updated,
+                  ContentType="application/xml", IfMatch=stored["ETag"])
+    table.update_item(Key={"pk": f"USER#{owner}", "sk": f"MATERIAL#{target_id}"},
+                      UpdateExpression="SET summary=:summary, updated_at=:now",
+                      ConditionExpression="attribute_exists(pk)",
+                      ExpressionAttributeValues={":summary": dynamo_value(summary), ":now": int(time.time())})
+    return response(200, {"material_library": public_library_summary(summary) | {
+        "library_id": target_id, "name": library["name"], "library_intent": "color_palette"}})
+
+
 def finalize_import(event, import_id):
     owner, data = user_id(event), body_json(event)
     key = {"pk": f"USER#{owner}", "sk": f"IMPORT#{import_id}"}
@@ -3246,6 +4421,8 @@ def finalize_import(event, import_id):
         asset_id, now = str(uuid.uuid4()), int(time.time())
         if pending["kind"] == "material":
             contents = retain_selected_material(contents, pending.get("material_name"))
+            if pending.get("target_library_id"):
+                return append_imported_swatches(owner, pending["target_library_id"], contents)
             if pending.get("library_intent") == "hatch_palette":
                 root = ET.fromstring(contents)
                 source_entries = [entry for material in root.findall("./Material") for entry in material.findall("./Entry")]
@@ -3280,9 +4457,13 @@ def finalize_import(event, import_id):
                     "name": pending.get("display_name") or os.path.splitext(filename)[0] or "Material Library",
                     "original_name": filename, "material_name": ", ".join(summary["material_names"])[:160],
                     "library_intent": pending.get("library_intent") or "color_palette",
+                    "laser_source_type": laser_source_type(pending.get("laser_source_type")),
+                    "motion_system_type": motion_system_type(pending.get("motion_system_type")),
                     "summary": dynamo_value(summary), "s3_key": destination, "created_at": now}
             response_body = {"material_library": public_library_summary(summary) | {
-                "library_id": asset_id, "name": item["name"], "library_intent": item["library_intent"]},
+                "library_id": asset_id, "name": item["name"], "library_intent": item["library_intent"],
+                "laser_source_type": item["laser_source_type"],
+                "motion_system_type": item["motion_system_type"]},
                 "import_adjustments": import_adjustments}
         else:
             recipe = json.loads(contents.decode("utf-8"))
@@ -3377,6 +4558,33 @@ def presigned_post(task_id, category, filename, content_type, maximum, digest, g
             "maximum_bytes": maximum}
 
 
+def thumbnail_presigned_post(task_id, content_type, digest):
+    """Return an optional, tightly bounded upload grant for a browser preview."""
+    normalized = str(content_type or "").strip().casefold()
+    extension = {"image/webp": "webp", "image/png": "png", "image/jpeg": "jpg"}.get(normalized)
+    if not extension:
+        return None
+    return presigned_post(
+        task_id, "thumbnail", f"input-thumbnail.{extension}", normalized,
+        MAX_THUMBNAIL_BYTES, digest,
+    )
+
+
+def snapshot_saved_input(task_id, digest, source_key, category, filename, maximum):
+    """Copy one mutable Vault object into the immutable retained job inputs."""
+    head = s3.head_object(Bucket=BUCKET, Key=source_key)
+    size = int(head.get("ContentLength") or 0)
+    if size < 1 or size > maximum:
+        raise ValueError("The selected saved input is empty or exceeds the allowed size")
+    destination = f"jobs/{task_id}/inputs/{category}-{safe_name(filename, 'input.bin')}"
+    s3.copy_object(
+        Bucket=BUCKET, CopySource={"Bucket": BUCKET, "Key": source_key}, Key=destination,
+        ContentType=str(head.get("ContentType") or "application/octet-stream"),
+        Metadata={"upload-capability": digest}, MetadataDirective="REPLACE",
+    )
+    return destination
+
+
 def create_upload(event):
     data = body_json(event)
     owner = user_id(event)
@@ -3394,6 +4602,8 @@ def create_upload(event):
     saved_material = owned_material(owner, saved_library_id) if saved_library_id else None
     if saved_library_id and not saved_material:
         return response(404, {"message": "Saved Material Library not found"})
+    if saved_material and material_library_intent(saved_material.get("library_intent")) == "processing_palette":
+        raise ValueError("Processing Palettes are for Depthmap tools and cannot be used as Rasterizer color input")
     saved_recipe = owned_recipe(owner, saved_recipe_id) if saved_recipe_id else None
     if saved_recipe_id and not saved_recipe:
         return response(404, {"message": "Saved Fauxlographic Palette not found"})
@@ -3407,6 +4617,7 @@ def create_upload(event):
         material_name = safe_name(f"{saved_recipe.get('name') or 'holographic-palette'}.clb", "holographic-palette.clb")
     artwork_type = str(data.get("artwork_content_type") or mimetypes.guess_type(artwork_name)[0] or "application/octet-stream")[:120]
     material_type = str(data.get("material_content_type") or "application/octet-stream")[:120]
+    thumbnail = thumbnail_presigned_post(task_id, data.get("thumbnail_content_type"), digest)
     now = int(time.time())
     runtime_item = {**runtime_key(task_id), "task_id": task_id, "user_id": owner,
                          "status": "uploading", "upload_capability": digest,
@@ -3415,8 +4626,14 @@ def create_upload(event):
                           "expires_at": now + TTL_SECONDS}
     if svg_only:
         runtime_item["svg_only"] = True
+    if thumbnail:
+        runtime_item["expected_thumbnail_key"] = thumbnail["key"]
+    saved_material_key = ""
     if saved_material:
-        runtime_item["saved_material_key"] = saved_material["s3_key"]
+        saved_material_key = snapshot_saved_input(
+            task_id, digest, saved_material["s3_key"], "material", material_name, MAX_MATERIAL_BYTES,
+        )
+        runtime_item["saved_material_key"] = saved_material_key
         runtime_item["saved_material_name"] = material_name
         runtime_item["saved_material_library_id"] = saved_library_id
     generated_material_key = ""
@@ -3452,8 +4669,12 @@ def create_upload(event):
         s3.put_object(Bucket=BUCKET, Key=generated_material_key, Body=library_bytes,
                       ContentType="application/xml", Metadata={"upload-capability":digest})
         runtime_item["generated_recipe_id"] = saved_recipe_id
-        runtime_item["saved_recipe_key"] = saved_recipe["s3_key"]
-        runtime_item["saved_recipe_name"] = safe_name(saved_recipe.get("original_name"), "recipe.json")
+        saved_recipe_name = safe_name(saved_recipe.get("original_name"), "recipe.json")
+        saved_recipe_key = f"jobs/{task_id}/inputs/recipe-{saved_recipe_name}"
+        s3.put_object(Bucket=BUCKET, Key=saved_recipe_key, Body=json.dumps(profile, separators=(",", ":")).encode("utf-8"),
+                      ContentType="application/json", Metadata={"upload-capability":digest})
+        runtime_item["saved_recipe_key"] = saved_recipe_key
+        runtime_item["saved_recipe_name"] = saved_recipe_name
         runtime_item["generated_material_name"] = saved_recipe.get("name") or "Fauxlographic Palette"
         runtime_item["generated_black_setting_name"] = embedded_black_name
         runtime_item["generated_recipe_count"] = len(measured)
@@ -3462,12 +4683,13 @@ def create_upload(event):
     result = {
         "task_id": task_id, "upload_token": token,
         "artwork": presigned_post(task_id, "artwork", artwork_name, artwork_type, MAX_ARTWORK_BYTES, digest),
+        "thumbnail": thumbnail,
         "expires_in_seconds": UPLOAD_CAPABILITY_SECONDS,
     }
     result["material"] = (None if svg_only else
                           {"key": generated_material_key, "saved": True, "generated": True, "name": material_name}
                           if saved_recipe else
-                          {"key": saved_material["s3_key"], "saved": True, "name": material_name}
+                          {"key": saved_material_key, "saved": True, "name": material_name}
                           if saved_material else
                           presigned_post(task_id, "material", material_name, material_type, MAX_MATERIAL_BYTES, digest))
     return response(201, result)
@@ -3752,6 +4974,461 @@ def verify_saved_recipe(key, owner, maximum):
         raise ValueError(f"The saved Fauxlographic Palette exceeds the {maximum / (1024 * 1024):g} MB limit. Choose a smaller palette or import a smaller palette file.")
 
 
+def validate_mandala_request(data):
+    """Validate bounded browser-authored Mandala Lab parameters without geometry work."""
+    if not isinstance(data, dict):
+        raise ValueError("Layered Mandala settings could not be read")
+
+    def number(name, minimum, maximum, default):
+        try:
+            value = float(data.get(name, default))
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"{name.replace('_', ' ').capitalize()} must be a number") from error
+        if not math.isfinite(value) or not minimum <= value <= maximum:
+            raise ValueError(f"{name.replace('_', ' ').capitalize()} must be between {minimum:g} and {maximum:g}")
+        return value
+
+    name = str(data.get("project_name") or "Layered Mandala").strip()[:120]
+    if not name:
+        raise ValueError("Enter a project name")
+    diameter = number("diameter_mm", 20, 1000, 150)
+    workbed_width = number("workbed_width_mm", diameter, 3000, diameter)
+    workbed_height = number("workbed_height_mm", diameter, 3000, diameter)
+    layers = data.get("layers")
+    if not isinstance(layers, list) or not 1 <= len(layers) <= 12:
+        raise ValueError("A Layered Mandala needs 1 to 12 layers")
+    permitted = {
+        "name", "layer_diameter_mm", "motif", "ornament_style", "motif_composition", "custom_svg", "construction", "support_mode", "rim_style",
+        "repetitions", "rings", "inner_radius_ratio", "motif_scale",
+        "motif_radial_position", "motif_tangential_position", "fragment_scale",
+        "radial_stretch", "tangent_stretch", "twist_degrees",
+        "rotation_degrees", "alternate_rotation", "mirror_alternating",
+        "rim_width_mm", "bridge_width_mm", "support_sweep_degrees",
+        "bridge_wave_amount", "bridge_wave_amplitude_mm", "bridge_wave_position",
+        "layer_openness", "opening_inner_ratio", "opening_rotation_degrees",
+        "flow_amount", "petal_fullness", "tip_sharpness", "curl_degrees",
+        "band_overlap", "mirror_wedges",
+    }
+    total_svg = 0
+    cleaned_layers = []
+    for index, layer in enumerate(layers, start=1):
+        if not isinstance(layer, dict) or set(layer) - permitted:
+            raise ValueError(f"Mandala layer {index} contains unsupported settings")
+        motif = str(layer.get("motif") or "petal").strip().lower()
+        if motif not in {"petal", "leaf", "diamond", "circle", "triangle", "star", "heart", "custom"}:
+            raise ValueError(f"Mandala layer {index} uses an unsupported motif")
+        custom_svg = layer.get("custom_svg")
+        if motif == "custom":
+            if not isinstance(custom_svg, dict) or set(custom_svg) - {"name", "svg"}:
+                raise ValueError(f"Mandala layer {index} needs a custom SVG motif")
+            svg_text = custom_svg.get("svg")
+            if not isinstance(svg_text, str) or not svg_text.strip() or len(svg_text) > 65_536:
+                raise ValueError(f"Mandala layer {index}'s custom SVG must be a plain SVG no larger than 64 KB")
+            lowered = svg_text.lower()
+            if not re.search(r"<svg(?:\s|>)", lowered) or any(token in lowered for token in (
+                "<!doctype", "<!entity", "<script", "<foreignobject", "<image", "<use",
+                "javascript:", "data:", "url(", "href=", "xlink:href=",
+            )):
+                raise ValueError(f"Mandala layer {index}'s custom SVG contains unsupported embedded or external content")
+            total_svg += len(svg_text)
+        else:
+            custom_svg = None
+
+        def layer_number(key, label, minimum, maximum, default):
+            try:
+                value = float(layer.get(key, default))
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"Mandala layer {index} {label} must be a number") from error
+            if not math.isfinite(value) or not minimum <= value <= maximum:
+                raise ValueError(
+                    f"Mandala layer {index} {label} must be between {minimum:g} and {maximum:g}"
+                )
+            return value
+
+        def layer_integer(key, label, minimum, maximum, default):
+            value = layer_number(key, label, minimum, maximum, default)
+            if not value.is_integer():
+                raise ValueError(f"Mandala layer {index} {label} must be a whole number")
+            return int(value)
+
+        def layer_boolean(key, label, default):
+            value = layer.get(key, default)
+            if not isinstance(value, bool):
+                raise ValueError(f"Mandala layer {index} {label} must be on or off")
+            return value
+
+        construction = str(layer.get("construction") or "cutout").strip().lower()
+        support_mode = str(layer.get("support_mode") or "automatic_bridges").strip().lower()
+        rim_style = str(layer.get("rim_style") or "closed").strip().lower()
+        ornament_style = str(layer.get("ornament_style") or "lotus").strip().lower()
+        motif_composition = str(layer.get("motif_composition") or "flow_character").strip().lower()
+        if construction not in {"cutout", "positive"}:
+            raise ValueError(f"Mandala layer {index} has an invalid construction mode")
+        if support_mode not in {"outer_rim", "automatic_bridges", "fully_connected", "loose"}:
+            raise ValueError(f"Mandala layer {index} has an invalid structural support mode")
+        if rim_style not in {"closed", "petal", "open"}:
+            raise ValueError(f"Mandala layer {index} has an invalid outer edge style")
+        if ornament_style not in {"lotus", "billow", "paisley", "rose_lace", "leaf_lace"}:
+            raise ValueError(f"Mandala layer {index} has an invalid ornament family")
+        if motif_composition not in {"flow_character", "whole_repeat", "kaleidoscope", "hybrid"}:
+            raise ValueError(f"Mandala layer {index} has an invalid motif composition")
+        layer_diameter = layer_number("layer_diameter_mm", "diameter", 20, diameter, diameter)
+        cleaned = {key: value for key, value in layer.items() if key in permitted}
+        cleaned.update({
+            "name": str(layer.get("name") or f"Layer {index}").strip()[:80] or f"Layer {index}",
+            "layer_diameter_mm": layer_diameter,
+            "motif": motif,
+            "custom_svg": custom_svg,
+            "construction": construction,
+            "support_mode": support_mode,
+            "rim_style": rim_style,
+            "ornament_style": ornament_style,
+            "motif_composition": motif_composition,
+            "repetitions": layer_integer("repetitions", "repetitions", 4, 32, 12),
+            "rings": layer_integer("rings", "rings", 1, 8, 3),
+            "inner_radius_ratio": layer_number("inner_radius_ratio", "inner radius", .05, .55, .18),
+            "motif_scale": layer_number("motif_scale", "motif scale", .2, .95, .72),
+            "motif_radial_position": layer_number("motif_radial_position", "motif radial position", -.4, .4, 0),
+            "motif_tangential_position": layer_number("motif_tangential_position", "motif sideways position", -.45, .45, 0),
+            "fragment_scale": layer_number("fragment_scale", "fragment scale", 1, 2.5, 1.7),
+            "radial_stretch": layer_number("radial_stretch", "radial stretch", .4, 1.8, 1),
+            "tangent_stretch": layer_number("tangent_stretch", "tangent stretch", .4, 1.8, 1),
+            "twist_degrees": layer_number("twist_degrees", "twist", -180, 180, 18),
+            "rotation_degrees": layer_number("rotation_degrees", "rotation", -180, 180, 0),
+            "alternate_rotation": layer_boolean("alternate_rotation", "alternate ring phase", True),
+            "mirror_alternating": layer_boolean("mirror_alternating", "mirror alternating motifs", False),
+            "rim_width_mm": layer_number("rim_width_mm", "rim width", .5, layer_diameter * .15, min(layer_diameter * .15, max(.5, layer_diameter * .025))),
+            "bridge_width_mm": layer_number("bridge_width_mm", "bridge width", .4, layer_diameter * .08, min(layer_diameter * .08, max(.4, layer_diameter * .012))),
+            "support_sweep_degrees": layer_number("support_sweep_degrees", "support sweep", -75, 75, 0),
+            "bridge_wave_amount": layer_number("bridge_wave_amount", "bridge wave amount", 0, 1, 0),
+            "bridge_wave_amplitude_mm": layer_number("bridge_wave_amplitude_mm", "bridge wave amplitude", 0, layer_diameter * .2, min(layer_diameter * .2, max(2, layer_diameter * .04))),
+            "bridge_wave_position": layer_number("bridge_wave_position", "bridge wave position", .1, .9, .5),
+            "layer_openness": layer_number("layer_openness", "openness", 0, 1, 0),
+            "opening_inner_ratio": layer_number("opening_inner_ratio", "opening inner position", .05, .85, .25),
+            "opening_rotation_degrees": layer_number("opening_rotation_degrees", "opening rotation", -180, 180, 0),
+            "flow_amount": layer_number("flow_amount", "flowing form", 0, 1, 0),
+            "petal_fullness": layer_number("petal_fullness", "petal fullness", .35, 1.8, 1),
+            "tip_sharpness": layer_number("tip_sharpness", "tip sharpness", .35, 3, 1.25),
+            "curl_degrees": layer_number("curl_degrees", "petal curl", -90, 90, 18),
+            "band_overlap": layer_number("band_overlap", "band overlap", 0, .65, .18),
+            "mirror_wedges": layer_boolean("mirror_wedges", "mirrored wedge pairs", True),
+        })
+        cleaned_layers.append(cleaned)
+    if total_svg > 120_000:
+        raise ValueError("Custom SVG motifs contain too much data; simplify the motifs or use fewer custom layers")
+    return {
+        "project_name": name,
+        "diameter_mm": diameter,
+        "workbed_width_mm": workbed_width,
+        "workbed_height_mm": workbed_height,
+        "layers": cleaned_layers,
+        "processing_palette_id": str(data.get("processing_palette_id") or "")[:80],
+        "material": str(data.get("material") or "")[:160],
+        "cut_entry_ref": str(data.get("cut_entry_ref") or "")[:120],
+    }
+
+
+def processing_role_assignment(owner, library_id, material_name, role):
+    item = table.get_item(
+        Key={"pk": f"USER#{owner}", "sk": "PREFERENCES"}, ConsistentRead=True,
+    ).get("Item") or {}
+    preferences = item.get("preferences") if isinstance(item.get("preferences"), dict) else {}
+    palette = (preferences.get("processing_palette_role_assignments") or {}).get(library_id) or {}
+    mappings = palette.get("materials") if isinstance(palette.get("materials"), dict) else None
+    roles = mappings.get(material_name, {}) if mappings is not None else palette
+    return str(roles.get(role) or "").strip() if isinstance(roles, dict) else ""
+
+
+def submit_mandala_job(event):
+    """Create a history-backed worker job for the Layered Mandala Lab."""
+    paused = service_paused_response()
+    if paused:
+        return paused
+    owner = user_id(event)
+    config = validate_mandala_request(body_json(event))
+    library = owned_material(owner, config["processing_palette_id"])
+    if not library:
+        return response(404, {"message": "Choose a saved Processing Palette"})
+    if material_library_intent(library.get("library_intent")) != "processing_palette":
+        raise ValueError("Layered Mandala jobs require a Processing Palette")
+    entries = (library.get("summary") or {}).get("entries") or []
+    material_name = config["material"]
+    material_entries = [entry for entry in entries if str(entry.get("material") or "") == material_name]
+    if not material_entries:
+        raise ValueError("Choose a material from the selected Processing Palette")
+    selected_ref = config["cut_entry_ref"] or processing_role_assignment(
+        owner, config["processing_palette_id"], material_name, "Cut",
+    )
+    selected = next((entry for entry in material_entries if str(entry.get("entry_ref") or "") == selected_ref), None)
+    if selected is None and not config["cut_entry_ref"]:
+        selected = next(
+            (entry for entry in material_entries if str(entry.get("description") or "").strip().casefold() == "cut"),
+            None,
+        )
+    if selected is None:
+        raise ValueError("Choose a Cut setting for the selected material")
+    if str(selected.get("type") or "").strip().casefold() != "cut":
+        raise ValueError("The selected Mandala Cut setting must use LightBurn Line mode")
+    config.update({
+        "processing_palette_name": str(library.get("name") or library.get("original_name") or "Processing Palette")[:160],
+        "cut_entry_ref": str(selected.get("entry_ref") or ""),
+        "cut_setting": {
+            "description": str(selected.get("description") or "Cut")[:160],
+            "material": material_name,
+            "type": str(selected.get("type") or "Cut"),
+            "settings": selected.get("settings") if isinstance(selected.get("settings"), dict) else {},
+        },
+    })
+    task_id = str(uuid.uuid4())
+    now = int(time.time())
+    payload = {"task_id": task_id, "job_type": "layered_mandala", "mandala": config, "user_id": owner}
+    history_config = deepcopy(config)
+    for layer in history_config["layers"]:
+        if isinstance(layer.get("custom_svg"), dict):
+            layer["custom_svg"] = {"name": str(layer["custom_svg"].get("name") or "custom-motif.svg")}
+    history = {
+        "pk": f"USER#{owner}", "sk": f"JOB#{now:010d}#{task_id}",
+        "task_id": task_id, "job_type": "layered_mandala",
+        "source_name": config["project_name"], "material_name": material_name,
+        "image_preset": "layered_mandala", "abstract_filter": "none",
+        "run_parameters": dynamo_value({"job_type": "layered_mandala", "mandala": history_config}),
+        "created_at": now, "updated_at": now, "status": "pending",
+        "artifact_prefix": f"users/{owner}/jobs/{task_id}/", "input_keys": [],
+        "expires_at": now + TTL_SECONDS,
+    }
+    owner_record = {
+        "pk": f"JOB#{task_id}", "sk": "OWNER", "user_id": owner,
+        "job_type": "layered_mandala", "source_name": config["project_name"],
+        "material_name": material_name, "image_preset": "layered_mandala",
+        "abstract_filter": "none", "created_at": now, "updated_at": now,
+        "history_sk": history["sk"], "status": "pending",
+        "artifact_prefix": history["artifact_prefix"], "input_keys": [],
+        "expires_at": now + TTL_SECONDS,
+    }
+    runtime_item = {
+        **runtime_key(task_id), "task_id": task_id, "user_id": owner,
+        "status": "pending", "payload": dynamo_value(payload), "log_count": 0,
+        "created_at": now, "updated_at": now, "expires_at": now + TTL_SECONDS,
+    }
+    with table.batch_writer() as batch:
+        batch.put_item(Item=runtime_item)
+        batch.put_item(Item=history)
+        batch.put_item(Item=owner_record)
+        batch.put_item(Item=admin_job_index_item(event, history))
+    try:
+        sqs.send_message(
+            QueueUrl=QUEUE_URL,
+            MessageBody=json.dumps({"task_id": task_id}, separators=(",", ":")),
+        )
+    except Exception:
+        # Nothing has been uploaded for a Mandala job, so remove the records
+        # atomically authored for this submission and let the client retry.
+        with table.batch_writer() as batch:
+            batch.delete_item(Key=runtime_key(task_id))
+            batch.delete_item(Key={"pk": history["pk"], "sk": history["sk"]})
+            batch.delete_item(Key={"pk": owner_record["pk"], "sk": owner_record["sk"]})
+            batch.delete_item(Key={"pk": "ADMIN#JOBS", "sk": history["sk"]})
+        raise
+    return response(202, {"task_id": task_id, "status": "pending"})
+
+
+def validate_spiralgrap_request(data):
+    """Validate the bounded, physical-set-style SpiralGraph controls."""
+    if not isinstance(data, dict):
+        raise ValueError("SpiralGraph settings could not be read")
+    def number(key, minimum, maximum, default):
+        try:
+            value = float(data.get(key, default))
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"{key.replace('_', ' ').capitalize()} must be a number") from error
+        if not math.isfinite(value) or not minimum <= value <= maximum:
+            raise ValueError(f"{key.replace('_', ' ').capitalize()} must be between {minimum:g} and {maximum:g}")
+        return value
+    diameter = number("diameter_mm", 20, 1000, 150)
+    layers = data.get("layers")
+    if not isinstance(layers, list) or not 1 <= len(layers) <= 6:
+        raise ValueError("A SpiralGraph project needs 1 to 6 drawing layers")
+    permitted = {"name", "track", "custom_svg", "track_width_percent", "track_height_percent", "gear_size_percent", "pen_reach_percent", "drawing_size_percent", "gear_teeth", "pen_hole", "side", "start_mark", "direction", "rotation_quarter_turns", "include_track", "output_mode", "fill_thickness_mm", "swatch_hex"}
+    clean_layers, total_svg = [], 0
+    for index, layer in enumerate(layers, start=1):
+        if not isinstance(layer, dict) or set(layer) - permitted:
+            raise ValueError(f"SpiralGraph drawing {index} contains unsupported settings")
+        track = str(layer.get("track") or "circle").lower()
+        if track not in {"circle", "oval", "rounded_square", "rounded_triangle", "custom"}:
+            raise ValueError(f"SpiralGraph drawing {index} has an unsupported track plate")
+        custom_svg = layer.get("custom_svg")
+        if track == "custom":
+            if not isinstance(custom_svg, dict) or set(custom_svg) - {"name", "svg"}:
+                raise ValueError(f"SpiralGraph drawing {index} needs a closed-path SVG track")
+            svg_text = custom_svg.get("svg")
+            if not isinstance(svg_text, str) or not svg_text.strip() or len(svg_text) > 65_536:
+                raise ValueError(f"SpiralGraph drawing {index}'s custom SVG must be no larger than 64 KB")
+            lowered = svg_text.lower()
+            if not re.search(r"<svg(?:\s|>)", lowered) or any(token in lowered for token in ("<!doctype", "<!entity", "<script", "<foreignobject", "<image", "<use", "javascript:", "data:", "url(", "href=", "xlink:href=")):
+                raise ValueError(f"SpiralGraph drawing {index}'s custom SVG contains unsupported content")
+            total_svg += len(svg_text)
+            custom_svg = {"name": str(custom_svg.get("name") or "custom-track.svg")[:120], "svg": svg_text}
+        else:
+            custom_svg = None
+        def choice(key, choices, default):
+            value = layer.get(key, default)
+            try:
+                value = int(value) if all(isinstance(item, int) for item in choices) else str(value).lower()
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"SpiralGraph drawing {index} has an invalid {key.replace('_', ' ')}") from error
+            if value not in choices:
+                raise ValueError(f"SpiralGraph drawing {index} has an invalid {key.replace('_', ' ')}")
+            return value
+        def layer_number(key, minimum, maximum, default):
+            try:
+                value = float(layer.get(key, default))
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"SpiralGraph drawing {index} has an invalid {key.replace('_', ' ')}") from error
+            if not math.isfinite(value) or not minimum <= value <= maximum:
+                raise ValueError(f"SpiralGraph drawing {index} {key.replace('_', ' ')} must be between {minimum:g} and {maximum:g}")
+            return value
+        try:
+            thickness = float(layer.get("fill_thickness_mm", 1.2))
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"SpiralGraph drawing {index} ribbon thickness must be a number") from error
+        if not math.isfinite(thickness) or not .1 <= thickness <= 25:
+            raise ValueError(f"SpiralGraph drawing {index} ribbon thickness must be between 0.1 and 25 mm")
+        include_track = layer.get("include_track", False)
+        if not isinstance(include_track, bool):
+            raise ValueError(f"SpiralGraph drawing {index} track outline choice must be on or off")
+        swatch_hex = str(layer.get("swatch_hex") or "").strip().upper()
+        if swatch_hex and swatch_hex not in PALETTE_NAMES and swatch_hex not in SPIRALGRAPH_BUILTIN_COLORS:
+            raise ValueError(f"SpiralGraph drawing {index} has an unsupported layer swatch")
+        clean_layers.append({
+            "name": str(layer.get("name") or f"Drawing {index}").strip()[:80] or f"Drawing {index}",
+            "track": track, "custom_svg": custom_svg,
+            "track_width_percent": layer_number("track_width_percent", 40, 160, 100),
+            "track_height_percent": layer_number("track_height_percent", 40, 160, 100),
+            "gear_size_percent": layer_number("gear_size_percent", 50, 150, 100),
+            "pen_reach_percent": layer_number("pen_reach_percent", 0, 125, 100),
+            "drawing_size_percent": layer_number("drawing_size_percent", 20, 100, 100),
+            "gear_teeth": choice("gear_teeth", {24, 30, 32, 36, 40, 42, 45, 48, 56, 60}, 40),
+            "pen_hole": choice("pen_hole", set(range(1, 7)), 5),
+            "side": choice("side", {"inside", "outside"}, "inside"),
+            "start_mark": choice("start_mark", set(range(1, 9)), 1),
+            "direction": choice("direction", {"clockwise", "counterclockwise"}, "clockwise"),
+            "rotation_quarter_turns": choice("rotation_quarter_turns", set(range(4)), 0),
+            "include_track": include_track,
+            "output_mode": choice("output_mode", {"line", "fill"}, "line"),
+            "fill_thickness_mm": thickness,
+            "swatch_hex": swatch_hex,
+        })
+    if total_svg > 120_000:
+        raise ValueError("Custom SpiralGraph SVG tracks contain too much data")
+    return {
+        "project_name": str(data.get("project_name") or "SpiralGraph Project").strip()[:120] or "SpiralGraph Project",
+        "diameter_mm": diameter,
+        "workbed_width_mm": number("workbed_width_mm", diameter, 3000, diameter),
+        "workbed_height_mm": number("workbed_height_mm", diameter, 3000, diameter),
+        "processing_palette_id": str(data.get("processing_palette_id") or "")[:80],
+        "color_palette_id": str(data.get("color_palette_id") or "")[:80],
+        "material": str(data.get("material") or "")[:160],
+        "score_entry_ref": str(data.get("score_entry_ref") or "")[:120],
+        "fill_entry_ref": str(data.get("fill_entry_ref") or "")[:120],
+        "layers": clean_layers,
+    }
+
+
+def submit_spiralgrap_job(event):
+    paused = service_paused_response()
+    if paused:
+        return paused
+    owner = user_id(event)
+    config = validate_spiralgrap_request(body_json(event))
+    color_library_id = config.get("color_palette_id") or ""
+    if color_library_id:
+        color_library = owned_material(owner, color_library_id)
+        if not color_library or material_library_intent(color_library.get("library_intent")) != "color_palette":
+            raise ValueError("Choose a saved Color Palette for SpiralGraph layer colors")
+        preferences_item = table.get_item(
+            Key={"pk": f"USER#{owner}", "sk": "PREFERENCES"}, ConsistentRead=True,
+        ).get("Item") or {}
+        preferences = preferences_item.get("preferences") or {}
+        color_entries = public_library_summary(color_library.get("summary"))["entries"]
+        swatch_entries = {
+            community_material_swatch(preferences, color_library_id, entry): entry
+            for entry in color_entries
+            if community_material_swatch(preferences, color_library_id, entry)
+        }
+        selected_swatches = [layer.get("swatch_hex") or "" for layer in config["layers"]]
+        if any(swatch not in swatch_entries for swatch in selected_swatches):
+            raise ValueError("One or more SpiralGraph layer swatches are not available in the selected Color Palette")
+        palette_indexes = {color: index for index, (_name, color) in enumerate(PALETTE)}
+        for layer in config["layers"]:
+            entry = swatch_entries[layer["swatch_hex"]]
+            setting_type = str(entry.get("type") or "Cut")
+            if setting_type.casefold() not in {"cut", "scan", "fill"}:
+                raise ValueError(f"SpiralGraph swatch '{entry.get('description') or layer['swatch_hex']}' must use a LightBurn Line or Fill setting")
+            layer["lightburn_index"] = palette_indexes[layer["swatch_hex"]]
+            layer["output_mode"] = "fill" if setting_type.casefold() in {"scan", "fill"} else "line"
+            layer["laser_setting"] = {
+                "description": str(entry.get("description") or PALETTE_NAMES[layer["swatch_hex"]])[:160],
+                "material": str(entry.get("material") or "")[:160],
+                "type": "Scan" if layer["output_mode"] == "fill" else "Cut",
+                "settings": entry.get("settings") if isinstance(entry.get("settings"), dict) else {},
+            }
+        config["color_palette_name"] = str(color_library.get("name") or color_library.get("original_name") or "Color Palette")[:160]
+        config["processing_palette_name"] = ""
+        config["score_setting"] = {}
+        config["fill_setting"] = {}
+        if not config["material"]:
+            config["material"] = str(color_library.get("material_name") or "Color Palette")[:160]
+    else:
+        if any(layer.get("swatch_hex") and layer["swatch_hex"] not in SPIRALGRAPH_BUILTIN_COLORS for layer in config["layers"]):
+            raise ValueError("Choose one of the built-in SpiralGraph colors or select a saved Color Palette")
+        library = owned_material(owner, config["processing_palette_id"])
+        if not library or material_library_intent(library.get("library_intent")) != "processing_palette":
+            raise ValueError("SpiralGraph jobs require a saved Processing Palette or Color Palette")
+        entries = [entry for entry in ((library.get("summary") or {}).get("entries") or []) if str(entry.get("material") or "") == config["material"]]
+        if not entries:
+            raise ValueError("Choose a material from the selected Processing Palette")
+        def setting(role, entry_ref, expected_type, required):
+            selected_ref = entry_ref or processing_role_assignment(owner, config["processing_palette_id"], config["material"], role)
+            if not selected_ref and role == "Score":
+                selected_ref = processing_role_assignment(owner, config["processing_palette_id"], config["material"], "Cut")
+            selected = next((entry for entry in entries if str(entry.get("entry_ref") or "") == selected_ref), None)
+            if selected is None and not entry_ref:
+                selected = next((entry for entry in entries if str(entry.get("description") or "").strip().casefold() == role.casefold()), None)
+            if selected is None and not entry_ref and role == "Score":
+                selected = next((entry for entry in entries if str(entry.get("description") or "").strip().casefold() == "cut"), None)
+            if selected is None and required:
+                raise ValueError(f"Choose a {role} setting for the selected material")
+            if selected is not None and str(selected.get("type") or "").casefold() != expected_type.casefold():
+                raise ValueError(f"The selected {role} setting must use LightBurn {'Line' if expected_type == 'Cut' else 'Fill'} mode")
+            if selected is None:
+                return "", {}
+            return str(selected.get("entry_ref") or ""), {"description": str(selected.get("description") or role)[:160], "material": config["material"], "type": str(selected.get("type") or expected_type), "settings": selected.get("settings") if isinstance(selected.get("settings"), dict) else {}}
+        needs_line = any(layer["output_mode"] == "line" or layer["include_track"] for layer in config["layers"])
+        needs_fill = any(layer["output_mode"] == "fill" for layer in config["layers"])
+        config["score_entry_ref"], config["score_setting"] = setting("Score", config["score_entry_ref"], "Cut", needs_line)
+        config["fill_entry_ref"], config["fill_setting"] = setting("Fill", config["fill_entry_ref"], "Scan", needs_fill)
+        config["processing_palette_name"] = str(library.get("name") or library.get("original_name") or "Processing Palette")[:160]
+    task_id, now = str(uuid.uuid4()), int(time.time())
+    payload = {"task_id": task_id, "job_type": "spiralgrap", "spiralgrap": config, "user_id": owner}
+    history_config = deepcopy(config)
+    for layer in history_config["layers"]:
+        if isinstance(layer.get("custom_svg"), dict):
+            layer["custom_svg"] = {"name": str(layer["custom_svg"].get("name") or "custom-track.svg")}
+    history = {"pk": f"USER#{owner}", "sk": f"JOB#{now:010d}#{task_id}", "task_id": task_id, "job_type": "spiralgrap", "source_name": config["project_name"], "material_name": config["material"], "image_preset": "spiralgrap", "abstract_filter": "none", "run_parameters": dynamo_value({"job_type": "spiralgrap", "spiralgrap": history_config}), "created_at": now, "updated_at": now, "status": "pending", "artifact_prefix": f"users/{owner}/jobs/{task_id}/", "input_keys": [], "expires_at": now + TTL_SECONDS}
+    owner_record = {"pk": f"JOB#{task_id}", "sk": "OWNER", "user_id": owner, "job_type": "spiralgrap", "source_name": config["project_name"], "material_name": config["material"], "image_preset": "spiralgrap", "abstract_filter": "none", "created_at": now, "updated_at": now, "history_sk": history["sk"], "status": "pending", "artifact_prefix": history["artifact_prefix"], "input_keys": [], "expires_at": now + TTL_SECONDS}
+    runtime_item = {**runtime_key(task_id), "task_id": task_id, "user_id": owner, "status": "pending", "payload": dynamo_value(payload), "log_count": 0, "created_at": now, "updated_at": now, "expires_at": now + TTL_SECONDS}
+    with table.batch_writer() as batch:
+        for item in (runtime_item, history, owner_record, admin_job_index_item(event, history)):
+            batch.put_item(Item=item)
+    try:
+        sqs.send_message(QueueUrl=QUEUE_URL, MessageBody=json.dumps({"task_id": task_id}, separators=(",", ":")))
+    except Exception:
+        with table.batch_writer() as batch:
+            batch.delete_item(Key=runtime_key(task_id)); batch.delete_item(Key={"pk": history["pk"], "sk": history["sk"]}); batch.delete_item(Key={"pk": owner_record["pk"], "sk": owner_record["sk"]}); batch.delete_item(Key={"pk": "ADMIN#JOBS", "sk": history["sk"]})
+        raise
+    return response(202, {"task_id": task_id, "status": "pending"})
+
+
 def create_holographic_upload(event):
     data = body_json(event)
     owner = user_id(event)
@@ -3759,6 +5436,8 @@ def create_holographic_upload(event):
     recipe = owned_recipe(owner, str(data.get("saved_holographic_recipe_id") or "").strip())
     if not material:
         return response(404, {"message": "Choose a saved Material Library"})
+    if material_library_intent(material.get("library_intent")) == "processing_palette":
+        raise ValueError("Processing Palettes cannot be used for Fauxlographic Artwork")
     if not recipe:
         return response(404, {"message": "Choose a saved Fauxlographic Palette"})
     task_id, token = str(uuid.uuid4()), secrets.token_urlsafe(32)
@@ -3766,23 +5445,36 @@ def create_holographic_upload(event):
     artwork_name = safe_name(data.get("artwork_name"), "artwork.png")
     artwork_type = str(data.get("artwork_content_type") or mimetypes.guess_type(artwork_name)[0]
                        or "application/octet-stream")[:120]
+    thumbnail = thumbnail_presigned_post(task_id, data.get("thumbnail_content_type"), digest)
+    material_name = safe_name(material.get("original_name"), "materials.clb")
+    recipe_name = safe_name(recipe.get("original_name"), "recipe.json")
+    material_key = snapshot_saved_input(
+        task_id, digest, material["s3_key"], "material", material_name, MAX_MATERIAL_BYTES,
+    )
+    recipe_key = snapshot_saved_input(
+        task_id, digest, recipe["s3_key"], "recipe", recipe_name, MAX_RECIPE_BYTES,
+    )
     now = int(time.time())
-    table.put_item(Item={
+    runtime_item = {
         **runtime_key(task_id), "task_id": task_id, "user_id": owner,
         "status": "uploading", "upload_capability": digest, "log_count": 0,
         "upload_expires_at": now + UPLOAD_CAPABILITY_SECONDS,
         "created_at": now, "updated_at": now, "expires_at": now + TTL_SECONDS,
-        "saved_material_key": material["s3_key"],
-        "saved_material_name": safe_name(material.get("original_name"), "materials.clb"),
-        "saved_recipe_key": recipe["s3_key"],
-        "saved_recipe_name": safe_name(recipe.get("original_name"), "recipe.json"),
-    }, ConditionExpression="attribute_not_exists(pk)")
+        "saved_material_key": material_key, "saved_material_name": material_name,
+        "saved_material_library_id": str(data.get("saved_material_library_id") or "").strip(),
+        "saved_recipe_key": recipe_key, "saved_recipe_name": recipe_name,
+        "saved_holographic_recipe_id": str(data.get("saved_holographic_recipe_id") or "").strip(),
+    }
+    if thumbnail:
+        runtime_item["expected_thumbnail_key"] = thumbnail["key"]
+    table.put_item(Item=runtime_item, ConditionExpression="attribute_not_exists(pk)")
     return response(201, {
         "task_id": task_id, "upload_token": token,
         "artwork": presigned_post(task_id, "artwork", artwork_name, artwork_type,
                                     MAX_ARTWORK_BYTES, digest),
-        "material": {"key": material["s3_key"], "saved": True},
-        "recipe": {"key": recipe["s3_key"], "saved": True},
+        "thumbnail": thumbnail,
+        "material": {"key": material_key, "saved": True},
+        "recipe": {"key": recipe_key, "saved": True},
         "expires_in_seconds": UPLOAD_CAPABILITY_SECONDS,
     })
 
@@ -3799,6 +5491,7 @@ def submit_holographic_job(event, task_id):
     if not valid_upload_capability(item, token):
         return response(403, {"message": "Upload capability is invalid or expired"})
     artwork_key = str(data.get("artwork_key") or "")
+    thumbnail_key = str(data.get("thumbnail_key") or "")
     recipe_key = str(data.get("recipe_key") or "")
     material_key = str(data.get("material_key") or "")
     if not artwork_key.startswith(f"jobs/{task_id}/inputs/"):
@@ -3812,8 +5505,12 @@ def submit_holographic_job(event, task_id):
         if cut_mode not in {"setting", "line", "fill", "offset_fill"}:
             raise ValueError("Choose a valid cut mode")
         artwork_head = verify_upload(artwork_key, item["upload_capability"], MAX_ARTWORK_BYTES)
-        verify_saved_recipe(recipe_key, user_id(event), MAX_RECIPE_BYTES)
-        verify_saved_material(material_key, user_id(event), MAX_MATERIAL_BYTES)
+        if thumbnail_key:
+            if thumbnail_key != str(item.get("expected_thumbnail_key") or ""):
+                raise ValueError("The artwork thumbnail does not match this job. Submit the job again to start a fresh upload.")
+            verify_upload(thumbnail_key, item["upload_capability"], MAX_THUMBNAIL_BYTES)
+        verify_upload(recipe_key, item["upload_capability"], MAX_RECIPE_BYTES)
+        verify_upload(material_key, item["upload_capability"], MAX_MATERIAL_BYTES)
     except (TypeError, ValueError) as error:
         return response(400, {"message": str(error)})
     payload = {
@@ -3853,7 +5550,8 @@ def submit_holographic_job(event, task_id):
         "abstract_filter": "none", "material_name": payload["material_name"],
         "run_parameters": dynamo_value(run_parameters), "created_at": now,
         "updated_at": now, "status": "pending", "artifact_prefix": artifact_prefix,
-        "input_keys": [artwork_key, recipe_key, material_key],
+        "input_keys": [key for key in (artwork_key, thumbnail_key, recipe_key, material_key) if key],
+        "thumbnail_key": thumbnail_key,
         "expires_at": now + TTL_SECONDS,
     }
     with table.batch_writer() as batch:
@@ -3863,7 +5561,8 @@ def submit_holographic_job(event, task_id):
             "job_type": "holographic_artwork",
             "created_at": now, "updated_at": now, "history_sk": history_sk,
             "status": "pending", "artifact_prefix": artifact_prefix,
-            "input_keys": [artwork_key, recipe_key, material_key],
+            "input_keys": [key for key in (artwork_key, thumbnail_key, recipe_key, material_key) if key],
+            "thumbnail_key": thumbnail_key,
             "expires_at": now + TTL_SECONDS,
         })
         batch.put_item(Item=admin_job_index_item(event, history))
@@ -3978,18 +5677,143 @@ def submit_job(event, task_id, guest=False):
     except (TypeError, ValueError):
         return response(400, {"message": "Pixel size must be at least 0.01 mm"})
     data["pixel_square_mm"] = str(pixel_square_mm)
+    try:
+        data["heat_reduction"] = normalize_heat_reduction(data.get("heat_reduction"))
+    except ValueError as error:
+        return response(400, {"message": str(error)})
+    raw_panel_tiling = data.get("panel_tiling") or {"enabled": False}
+    try:
+        panel_tiling = json.loads(raw_panel_tiling) if isinstance(raw_panel_tiling, str) else raw_panel_tiling
+    except (TypeError, json.JSONDecodeError):
+        return response(400, {"message": "Panel Tiling settings could not be read. Turn Panel Tiling off and on, then configure it again."})
+    if not isinstance(panel_tiling, dict):
+        return response(400, {"message": "Panel Tiling settings could not be read. Turn Panel Tiling off and on, then configure it again."})
+    raw_panel_enabled = panel_tiling.get("enabled")
+    enabled = (
+        raw_panel_enabled is True
+        or isinstance(raw_panel_enabled, (int, float)) and not isinstance(raw_panel_enabled, bool) and raw_panel_enabled == 1
+        or isinstance(raw_panel_enabled, str) and raw_panel_enabled.strip().lower() in {"true", "1", "yes", "on"}
+    )
+    if enabled:
+        def panel_number(name, minimum, maximum, default, legacy_name=None):
+            try:
+                raw = panel_tiling.get(name, panel_tiling.get(legacy_name, default) if legacy_name else default)
+                value = float(raw)
+            except (TypeError, ValueError):
+                raise ValueError
+            if not math.isfinite(value) or not minimum <= value <= maximum:
+                raise ValueError
+            return value
+        def panel_count(name, default):
+            raw = panel_tiling.get(name, default)
+            if isinstance(raw, bool):
+                raise ValueError
+            value = int(raw)
+            if str(raw).strip() not in {str(value), f"{value}.0"} or not 1 <= value <= 20:
+                raise ValueError
+            return value
+        try:
+            tile_width = panel_number("tile_width_mm", 1, 3000, 100)
+            tile_height = panel_number("tile_height_mm", 1, 3000, 100)
+            columns, rows = panel_count("columns", 2), panel_count("rows", 2)
+            gap_x = panel_number("gap_x_mm", 0, 1000, 0)
+            gap_y = panel_number("gap_y_mm", 0, 1000, 0)
+            inset = panel_number("edge_inset_mm", 0, 100, 0)
+            workbed_width = panel_number("workbed_width_mm", 1, 3000, 350, "origin_x_mm")
+            workbed_height = panel_number("workbed_height_mm", 1, 3000, 350, "origin_y_mm")
+            order = str(panel_tiling.get("order") or "row_major").strip().lower()
+            fit_mode = str(panel_tiling.get("fit_mode") or "stretch").strip().lower()
+            align_x = str(panel_tiling.get("align_x") or "center").strip().lower()
+            align_y = str(panel_tiling.get("align_y") or "center").strip().lower()
+            padding_mode = str(panel_tiling.get("padding_mode") or "unengraved").strip().lower()
+            border_mode = str(panel_tiling.get("border_mode") or "none").strip().lower()
+            border_width = panel_number("border_width_mm", 0, 100, 0)
+            padding_swatch = str(panel_tiling.get("padding_swatch_hex") or "").strip().upper()
+            border_swatch = str(panel_tiling.get("border_swatch_hex") or "").strip().upper()
+            if columns * rows > 100 or inset * 2 >= min(tile_width, tile_height):
+                raise ValueError
+            if tile_width > workbed_width or tile_height > workbed_height:
+                return response(400, {"message": "Panel Tiling tile dimensions must fit inside the described workbed. Increase the workbed dimensions or use smaller tiles."})
+            if order not in {"row_major", "column_major", "serpentine"}:
+                raise ValueError
+            if fit_mode not in {"stretch", "fit", "fill"} or align_x not in {"start", "center", "end"} or align_y not in {"start", "center", "end"}:
+                raise ValueError
+            if padding_mode not in {"unengraved", "swatch"} or border_mode not in {"none", "assembly", "panel"}:
+                raise ValueError
+            if fit_mode != "fit":
+                padding_mode = "unengraved"
+                padding_swatch = ""
+            if padding_swatch and not re.fullmatch(r"#[0-9A-F]{6}", padding_swatch):
+                raise ValueError
+            if border_swatch and not re.fullmatch(r"#[0-9A-F]{6}", border_swatch):
+                raise ValueError
+            if padding_mode == "swatch" and not padding_swatch:
+                raise ValueError
+            if border_mode != "none" and (not border_swatch or border_width <= 0 or border_width * 2 >= min(tile_width, tile_height)):
+                raise ValueError
+            assembled_width = columns * tile_width + (columns - 1) * gap_x
+            assembled_height = rows * tile_height + (rows - 1) * gap_y
+            processing_width = round(assembled_width / pixel_square_mm)
+            processing_height = round(assembled_height / pixel_square_mm)
+            tile_processing_width = max(1, round(tile_width / pixel_square_mm))
+            tile_processing_height = max(1, round(tile_height / pixel_square_mm))
+            high_resolution_panel = max(processing_width, processing_height) > MAX_STANDARD_PROCESSING_AXIS
+            if high_resolution_panel and max(tile_processing_width, tile_processing_height) > MAX_STANDARD_PROCESSING_AXIS:
+                return response(400, {"message": "Each high-resolution panel must fit within 1,600 processing pixels on each axis. Increase Pixel size or use smaller tile dimensions."})
+            total_panel_pixels = tile_processing_width * tile_processing_height * columns * rows
+            if high_resolution_panel and total_panel_pixels > MAX_HIGH_RES_PANEL_PIXELS:
+                return response(400, {"message": "This high-resolution panel layout exceeds the 40-million processed-pixel job limit. Increase Pixel size, reduce the tile count, or use smaller tiles."})
+        except (TypeError, ValueError):
+            return response(400, {"message": "Panel Tiling contains an invalid size, count, gap, inset, workbed, image-fitting, padding, border, or tile-order setting. Review the Panel Tiling controls and submit again."})
+        panel_tiling = {
+            "enabled": True, "tile_width_mm": tile_width, "tile_height_mm": tile_height,
+            "columns": columns, "rows": rows, "gap_x_mm": gap_x, "gap_y_mm": gap_y,
+            "edge_inset_mm": inset, "workbed_width_mm": workbed_width, "workbed_height_mm": workbed_height,
+            "order": order,
+            "fit_mode": fit_mode, "align_x": align_x, "align_y": align_y,
+            "padding_mode": padding_mode, "padding_swatch_hex": padding_swatch,
+            "border_mode": border_mode, "border_swatch_hex": border_swatch,
+            "border_width_mm": border_width,
+            "include_tile_ids": not (
+                panel_tiling.get("include_tile_ids") is False
+                or panel_tiling.get("include_tile_ids") == 0
+                or isinstance(panel_tiling.get("include_tile_ids"), str)
+                and panel_tiling.get("include_tile_ids").strip().lower() in {"false", "0", "no", "off"}
+            ),
+        }
+        data["new_width"] = str(processing_width)
+        data["new_height"] = str(processing_height)
+        data["high_resolution_panel"] = high_resolution_panel
+        data["high_capacity_worker"] = needs_high_capacity_worker(processing_width, processing_height)
+    else:
+        panel_tiling = {"enabled": False}
+        data["high_resolution_panel"] = False
+        try:
+            standard_dimensions = [
+                int(data.get(name) or 0) for name in ("new_width", "new_height")
+            ]
+            if any(value < 0 or value > MAX_STANDARD_PROCESSING_AXIS for value in standard_dimensions):
+                raise ValueError
+        except (TypeError, ValueError):
+            return response(400, {"message": "Ordinary Rasterizer jobs are limited to 1,600 processing pixels per axis. Enable Panel Tiling for a larger assembled image."})
+        data["high_capacity_worker"] = needs_high_capacity_worker(*standard_dimensions)
+    data["panel_tiling"] = panel_tiling
     crop_shape = str(data.get("crop_shape") or "").strip().lower()
     if crop_shape not in {"", "rectangle", "square", "oval", "circle", "transparency"}:
         return response(400, {"message": "Choose a valid artwork crop shape"})
     data["crop_shape"] = crop_shape
+    white_is = str(data.get("white_is") or "engraved").strip().lower()
+    if white_is not in {"engraved", "unengraved"}:
+        return response(400, {"message": "Choose whether White is Engraved with White or Unengraved"})
+    data["white_is"] = white_is
     data["image_preset"] = preset
     data["abstract_filter"] = preset.removeprefix("abstract_") if preset.startswith("abstract_") else "none"
     data["abstract_filter_parameters"] = json.dumps(parameters, separators=(",", ":"))
     geometry_style = str(data.get("geometry_style") or "vectors").strip().lower()
-    if geometry_style not in {"vectors", "glyphs", "krasnow_grating", "by_swatch"}:
+    if geometry_style not in {"vectors", "glyphs", "halftone_newsprint", "krasnow_grating", "by_swatch"}:
         return response(400, {"message": "Choose a valid geometry style"})
-    if geometry_style in {"glyphs", "krasnow_grating", "by_swatch"} and data["abstract_filter"] in {
-        "halftone_newsprint", "optical_color_mix", "krasnow_grating",
+    if geometry_style in {"glyphs", "halftone_newsprint", "krasnow_grating", "by_swatch"} and data["abstract_filter"] in {
+        "optical_color_mix",
     }:
         return response(400, {"message": "This Geometry Style is not available with the selected specialized image style"})
     raw_geometry_parameters = data.get("geometry_style_parameters") or "{}"
@@ -4014,16 +5838,18 @@ def submit_job(event, task_id, guest=False):
         return response(400, {"message": "The Geometry Style settings are too large to submit. Remove extra Flow Painter regions, masks, or brush strokes and try again."})
     numeric_geometry_parameters = {
         "cell_size_mm", "minimum_glyph_ratio", "maximum_glyph_ratio",
-        "non_black_glyph_density", "tone_curve", "contrast", "grid_angle",
+        "non_black_glyph_density", "minimum_dot_ratio", "maximum_dot_ratio",
+        "non_black_dot_density", "tone_curve", "contrast", "grid_angle",
         "glyph_rotation", "seed", "speed_spread", "gradient_top",
         "gradient_bottom", "gradient_curve", "hue_rotation",
         "saturation_cutoff", "patch_size_mm", "line_spacing_mm",
         "hue_line_spacing_minimum_mm", "hue_line_spacing_maximum_mm",
         "angle_min", "angle_max", "custom_glyph_threshold",
-        "custom_glyph_padding",
+        "custom_glyph_padding", "custom_cell_padding",
     }
     toggle_geometry_parameters = {
-        "invert", "invert_fill", "black_only", "preserve_black", "custom_glyph_invert",
+        "invert", "invert_fill", "black_only", "square_dots", "preserve_black", "custom_glyph_invert",
+        "tight_pack_geometry", "random_rotation",
     }
     glyph_shapes = {
         "circle", "square", "diamond", "triangle", "hexagon", "octagon",
@@ -4034,9 +5860,10 @@ def submit_job(event, task_id, guest=False):
     cell_shapes = {
         "square", "hexagon", "triangle", "diamond", "skull", "heart",
         "space_invader", "ghost", "bat", "alien_head", "paw_print",
-        "fish_scale", "puzzle_piece",
+        "fish_scale", "puzzle_piece", "custom",
     }
     gradient_scopes = {"entire_artwork", "each_shape"}
+    glyph_size_sources = {"source_brightness", "seeded_variation"}
     grating_render_modes = {"line", "fill"}
     gradient_directions = {
         "top_to_bottom", "bottom_to_top", "left_to_right", "right_to_left",
@@ -4050,7 +5877,14 @@ def submit_job(event, task_id, guest=False):
             "The custom glyph image couldn't be used. Remove it and choose a PNG, "
             "JPEG, or WebP image again."
         )
-        if not isinstance(value, dict) or set(value) != {"width", "height", "data"}:
+        allowed_keys = {"width", "height", "data"}
+        if flow_region_number is not None:
+            allowed_keys.add("alpha")
+        if (
+            not isinstance(value, dict)
+            or not {"width", "height", "data"}.issubset(value)
+            or set(value) - allowed_keys
+        ):
             raise ValueError(message)
         width, height, encoded = value.get("width"), value.get("height"), value.get("data")
         if (
@@ -4064,6 +5898,32 @@ def submit_job(event, task_id, guest=False):
         except Exception as error:
             raise ValueError(message) from error
         if len(decoded) != width * height:
+            raise ValueError(message)
+        if "alpha" in value:
+            encoded_alpha = value.get("alpha")
+            if not isinstance(encoded_alpha, str) or len(encoded_alpha) > 21856:
+                raise ValueError(message)
+            try:
+                decoded_alpha = base64.b64decode(encoded_alpha, validate=True)
+            except Exception as error:
+                raise ValueError(message) from error
+            if len(decoded_alpha) != width * height:
+                raise ValueError(message)
+    def validate_custom_svg(value, label):
+        message = (
+            f"The custom {label} SVG couldn't be used. Choose a plain SVG "
+            "containing one or more closed vector shapes."
+        )
+        if not isinstance(value, dict) or set(value) - {"name", "svg"}:
+            raise ValueError(message)
+        svg_text = value.get("svg")
+        if not isinstance(svg_text, str) or not svg_text.strip() or len(svg_text) > 65_536:
+            raise ValueError(message)
+        lowered = svg_text.lower()
+        if not re.search(r"<svg(?:\s|>)", lowered) or any(token in lowered for token in (
+            "<!doctype", "<!entity", "<script", "<foreignobject", "<image",
+            "<use", "javascript:", "data:", "url(", "href=", "xlink:href=",
+        )):
             raise ValueError(message)
     def validate_fauxlogram_flow(value):
         if not isinstance(value, dict):
@@ -4193,6 +6053,8 @@ def submit_job(event, task_id, guest=False):
         for key, value in section.items():
             valid = (
                 (key == "glyph_shape" and value in glyph_shapes)
+                or (key == "glyph_size_source" and value in glyph_size_sources)
+                or (key == "dot_size_source" and value in glyph_size_sources)
                 or (key == "cell_shape" and value in cell_shapes)
                 or (key == "grating_render_mode" and value in grating_render_modes)
                 or (key == "fauxlogram_gradient_scope" and value in gradient_scopes)
@@ -4202,6 +6064,7 @@ def submit_job(event, task_id, guest=False):
                 )
                 or (key == "fauxlogram_flow" and isinstance(value, dict))
                 or (key == "custom_glyph_mask" and isinstance(value, dict))
+                or (key in {"custom_glyph_svg", "custom_cell_svg"} and isinstance(value, dict))
                 or (key in toggle_geometry_parameters and isinstance(value, (bool, int)) and value in {0, 1})
                 or (
                     key in numeric_geometry_parameters
@@ -4213,19 +6076,31 @@ def submit_job(event, task_id, guest=False):
             if not valid:
                 if key == "custom_glyph_mask":
                     validate_compact_mask(value)
+                if key == "custom_glyph_svg":
+                    validate_custom_svg(value, "glyph")
+                if key == "custom_cell_svg":
+                    validate_custom_svg(value, "cell")
                 raise ValueError(f"Geometry Style control '{str(key)[:60]}' has an invalid value. Use Reset geometry settings, configure it again, and submit the job again.")
             if key == "fauxlogram_flow":
                 validate_fauxlogram_flow(value)
             elif key == "custom_glyph_mask":
                 validate_compact_mask(value)
+            elif key == "custom_glyph_svg":
+                validate_custom_svg(value, "glyph")
+            elif key == "custom_cell_svg":
+                validate_custom_svg(value, "cell")
         if section.get("invert_fill") and section.get("black_only"):
             raise ValueError("Invert Fill and Black Only cannot be used together. Turn off one of those Geometry Style controls and submit again.")
-        if section.get("glyph_shape") == "custom" and not section.get("custom_glyph_mask"):
-            raise ValueError("Upload a custom glyph image before submitting the job")
+        if section.get("glyph_shape") == "custom" and not (
+            section.get("custom_glyph_mask") or section.get("custom_glyph_svg")
+        ):
+            raise ValueError("Upload a custom glyph image or SVG before submitting the job.")
+        if section.get("cell_shape") == "custom" and not section.get("custom_cell_svg"):
+            raise ValueError("Upload a custom cell SVG before submitting the job.")
 
     try:
         if geometry_style == "by_swatch":
-            if set(geometry_parameters) - {"assignments", "glyphs", "krasnow_grating"}:
+            if set(geometry_parameters) - {"assignments", "glyphs", "halftone_newsprint", "krasnow_grating"}:
                 raise ValueError("Choose-by-Swatch geometry settings could not be read. Use Reset geometry settings, review the swatch routing, and submit again.")
             assignments = geometry_parameters.get("assignments") or {}
             if not isinstance(assignments, dict) or len(assignments) > 64:
@@ -4242,17 +6117,20 @@ def submit_job(event, task_id, guest=False):
                     raise ValueError("A Choose-by-Swatch color could not be read. Reload Rasterizer, review the swatch routing, and submit again.")
                 if color_hex not in selected_hexes | {"#000000"}:
                     raise ValueError(f"Choose-by-Swatch routing includes {color_hex}, which is not selected for this job. Select that swatch or remove its routing, then submit again.")
-                if assigned_style not in {"vectors", "glyphs", "krasnow_grating"}:
-                    raise ValueError(f"Choose-by-Swatch routing for {color_hex} has an unsupported geometry. Choose Vectors, Glyphs, or Krasnow and submit again.")
+                if assigned_style not in {"vectors", "glyphs", "halftone_newsprint", "krasnow_grating"}:
+                    raise ValueError(f"Choose-by-Swatch routing for {color_hex} has an unsupported geometry. Choose Vectors, Glyphs, Halftone Newsprint, or Krasnow and submit again.")
                 clean_assignments[color_hex] = assigned_style
             clean_assignments["#000000"] = "vectors"
             glyph_parameters = geometry_parameters.get("glyphs") or {}
+            halftone_parameters = geometry_parameters.get("halftone_newsprint") or {}
             krasnow_parameters = geometry_parameters.get("krasnow_grating") or {}
             validate_geometry_section(glyph_parameters)
+            validate_geometry_section(halftone_parameters)
             validate_geometry_section(krasnow_parameters)
             geometry_parameters = {
                 "assignments": clean_assignments,
                 "glyphs": glyph_parameters,
+                "halftone_newsprint": halftone_parameters,
                 "krasnow_grating": krasnow_parameters,
             }
         else:
@@ -4323,6 +6201,8 @@ def submit_job(event, task_id, guest=False):
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as error:
             return response(400, {"message": str(error) or "The Fauxlographic Swatch Palette is malformed"})
     generated_recipe_id = str(item.get("generated_recipe_id") or "")
+    if generated_recipe_id and panel_tiling.get("enabled"):
+        return response(400, {"message": "Panel Tiling is currently available for Rasterizer Material Library and SVG-Only jobs, not Fauxlographic Palette artwork exports."})
     raw_overrides = data.get("color_name_overrides") or {}
     try:
         overrides = json.loads(raw_overrides) if isinstance(raw_overrides, str) else raw_overrides
@@ -4386,6 +6266,12 @@ def submit_job(event, task_id, guest=False):
             return response(400, {"message": "Select at least one valid raster palette swatch"})
         selected_hexes = [allowed_names[name.casefold()] for name in requested_names]
     data["selected_color_hexes"] = selected_hexes
+    if panel_tiling.get("enabled"):
+        selected_panel_hexes = {str(color).upper() for color in selected_hexes}
+        if panel_tiling.get("padding_mode") == "swatch" and panel_tiling.get("padding_swatch_hex") not in selected_panel_hexes:
+            return response(400, {"message": "Choose an enabled raster swatch for the Panel Tiling extra area."})
+        if panel_tiling.get("border_mode") != "none" and panel_tiling.get("border_swatch_hex") not in selected_panel_hexes:
+            return response(400, {"message": "Choose an enabled raster swatch for the Panel Tiling border."})
     if generated_recipe_id:
         data["selected_holographic_recipe_indexes"] = selected_recipe_indexes
         data["image_preset"] = "holographic_artwork"
@@ -4394,6 +6280,7 @@ def submit_job(event, task_id, guest=False):
     data["colors"] = ",".join(clean_overrides[color] for color in selected_hexes)
     data.pop("upload_token", None)
     artwork_key = str(data.pop("artwork_key", ""))
+    thumbnail_key = str(data.pop("thumbnail_key", ""))
     material_key = str(data.pop("material_key", ""))
     expected_prefix = f"jobs/{task_id}/inputs/"
     if not artwork_key.startswith(expected_prefix):
@@ -4405,12 +6292,19 @@ def submit_job(event, task_id, guest=False):
         return response(400, {"message": "We couldn't match the selected Material Library to this job. Review your library choice, then submit the job again."})
     try:
         artwork_head = verify_upload(artwork_key, item["upload_capability"], MAX_ARTWORK_BYTES)
+        if thumbnail_key:
+            if thumbnail_key != str(item.get("expected_thumbnail_key") or ""):
+                raise ValueError("The artwork thumbnail does not match this job. Submit the job again to start a fresh upload.")
+            verify_upload(thumbnail_key, item["upload_capability"], MAX_THUMBNAIL_BYTES)
         if svg_only:
             pass
         elif saved_material_key:
             if material_key != saved_material_key:
                 raise ValueError("The saved Material Library no longer matches this upload. Review your library choice, then submit the job again.")
-            verify_saved_material(material_key, owner, MAX_MATERIAL_BYTES)
+            if material_key.startswith(expected_prefix):
+                verify_upload(material_key, item["upload_capability"], MAX_MATERIAL_BYTES)
+            else:
+                verify_saved_material(material_key, owner, MAX_MATERIAL_BYTES)
         else:
             verify_upload(material_key, item["upload_capability"], MAX_MATERIAL_BYTES)
     except ValueError as error:
@@ -4496,7 +6390,8 @@ def submit_job(event, task_id, guest=False):
         "material_name": str(data.get("material") or ""),
         "run_parameters": dynamo_value(data), "created_at": now,
         "updated_at": now, "status": "pending", "artifact_prefix": artifact_prefix,
-        "input_keys": list(dict.fromkeys(key for key in (artwork_key, material_key, recipe_input_key) if key)),
+        "input_keys": list(dict.fromkeys(key for key in (artwork_key, thumbnail_key, material_key, recipe_input_key) if key)),
+        "thumbnail_key": thumbnail_key,
         "expires_at": now + TTL_SECONDS,
     }
     owner_record = {
@@ -4507,7 +6402,8 @@ def submit_job(event, task_id, guest=False):
         "abstract_filter": str(data.get("abstract_filter") or "none"),
         "created_at": now, "updated_at": now, "history_sk": history_sk,
         "status": "pending", "artifact_prefix": artifact_prefix,
-        "input_keys": list(dict.fromkeys(key for key in (artwork_key, material_key, recipe_input_key) if key)),
+        "input_keys": list(dict.fromkeys(key for key in (artwork_key, thumbnail_key, material_key, recipe_input_key) if key)),
+        "thumbnail_key": thumbnail_key,
         "expires_at": now + (GUEST_JOB_SECONDS if guest else TTL_SECONDS),
     }
     with table.batch_writer() as batch:
@@ -4520,7 +6416,11 @@ def submit_job(event, task_id, guest=False):
             admin_index["expires_at"] = now + GUEST_JOB_SECONDS
         batch.put_item(Item=admin_index)
     try:
-        sqs.send_message(QueueUrl=QUEUE_URL, MessageBody=json.dumps({"task_id": task_id}, separators=(",", ":")))
+        queue_message = {"task_id": task_id}
+        worker_type = raster_job_worker_type(data)
+        if worker_type:
+            queue_message["worker_type"] = worker_type
+        sqs.send_message(QueueUrl=QUEUE_URL, MessageBody=json.dumps(queue_message, separators=(",", ":")))
     except Exception:
         # Restore the capability so a transient SQS error is safely retryable.
         table.update_item(
@@ -4564,6 +6464,22 @@ def get_job(event, task_id, guest=False):
 
 def handler(event, _context):
     try:
+        if event.get("internal_action") == "send_release_announcement":
+            campaign_id = str(event.get("campaign_id") or "")
+            try:
+                return deliver_release_announcement(campaign_id)
+            except Exception as error:
+                print(f"Release announcement delivery failed: {error}", flush=True)
+                if campaign_id:
+                    table.update_item(
+                        Key=release_campaign_key(campaign_id),
+                        UpdateExpression="SET #status=:failed, updated_at=:now",
+                        ExpressionAttributeNames={"#status": "status"},
+                        ExpressionAttributeValues={
+                            ":failed": "failed", ":now": int(time.time()),
+                        },
+                    )
+                return {"status": "failed"}
         method = ((event.get("requestContext") or {}).get("http") or {}).get("method", "GET")
         path = unquote(event.get("rawPath") or "/")
         if method == "GET" and path == "/service-status":
@@ -4621,6 +6537,10 @@ def handler(event, _context):
             return create_holographic_calibration(event, upload_task_id=holographic_parts[2])
         if method == "POST" and path == "/color-discovery/grids":
             return create_color_discovery_grid(event)
+        if method == "POST" and path == "/mandala/jobs":
+            return submit_mandala_job(event)
+        if method == "POST" and path in {"/spiralgraph/jobs", "/spiralgrap/jobs"}:
+            return submit_spiralgrap_job(event)
         color_parts = path.strip("/").split("/")
         if (method == "POST" and len(color_parts) == 3
                 and color_parts[:2] == ["color-discovery", "grids"]):
@@ -4642,8 +6562,16 @@ def handler(event, _context):
             return admin_jobs(event)
         if method == "GET" and path == "/admin/users":
             return admin_users(event)
+        if method == "GET" and path == "/admin/object-counts":
+            return admin_object_counts(event)
+        if method == "GET" and path == "/admin/release-announcement":
+            return release_announcement_status(event)
+        if method == "POST" and path == "/admin/release-announcement/announce":
+            return announce_release(event)
         if path == "/admin/service-control" and method in {"GET", "POST"}:
             return admin_service_control(event)
+        if method == "GET" and path == "/admin/state-transitions":
+            return admin_state_transitions(event)
         if method == "GET" and path == "/community-set/settings":
             return community_settings(event)
         if method == "POST" and path == "/account/community-set":
@@ -4660,6 +6588,8 @@ def handler(event, _context):
             return create_holographic_calibration(event, upload_task_id=parts[2])
         if method == "GET" and len(parts) == 3 and parts[:2] == ["color-discovery", "grids"]:
             return get_color_discovery_grid(event, parts[2])
+        if method == "DELETE" and len(parts) == 3 and parts[:2] == ["color-discovery", "grids"]:
+            return delete_color_discovery_grid(event, parts[2])
         if method == "POST" and len(parts) == 4 and parts[:2] == ["account", "imports"] and parts[3] == "finalize":
             uuid.UUID(parts[2])
             return finalize_import(event, parts[2])
@@ -4682,6 +6612,9 @@ def handler(event, _context):
         if method in {"GET", "DELETE"} and len(parts) == 3 and parts[:2] == ["account", "jobs"]:
             uuid.UUID(parts[2])
             return account_job(event, parts[2]) if method == "GET" else delete_account_job(event, parts[2])
+        if method == "POST" and len(parts) == 4 and parts[:2] == ["account", "jobs"] and parts[3] == "rerun":
+            uuid.UUID(parts[2])
+            return rerun_account_job(event, parts[2])
         if method == "GET" and len(parts) == 3 and parts[:2] == ["admin", "jobs"]:
             uuid.UUID(parts[2])
             return admin_job(event, parts[2])

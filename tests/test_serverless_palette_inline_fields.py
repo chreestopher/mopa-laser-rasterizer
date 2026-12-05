@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import io
 import json
 import re
@@ -33,9 +34,9 @@ def test_color_palette_inline_editor_uses_fixed_public_setting_contract():
         assert declaration in script
 
     assert "colorPaletteSettingMarkup(settings)" in script
-    assert 'library.library_intent==="hatch_palette"?importedSettingMarkup(settings):colorPaletteSettingMarkup(settings)' in script
+    assert 'importedSettingMarkup(settings,sourceType,motionType):colorPaletteSettingMarkup(settings)' in script
     assert "<label>Cut Mode<select" in script
-    assert 'src="/vault.js?v=12"' in page
+    assert 'src="/vault.js?v=17"' in page
     assert 'return [["","Not specified"],...field.options]' in script
     assert 'normalized==="true"' in script
     assert 'normalized==="false"' in script
@@ -48,13 +49,15 @@ def test_missing_scan_pulse_width_remains_unspecified():
     tree = ast.parse(handler_path.read_text(encoding="utf-8"))
     names = {
         "effective_lightburn_settings",
+        "lightburn_entry_path",
+        "lightburn_entry_ref",
         "material_summary",
     }
     functions = [
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name in names
     ]
-    namespace = {"ET": ET}
+    namespace = {"ET": ET, "hashlib": hashlib}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(handler_path), "exec"), namespace)
     source = b'''<LightBurnLibrary><Material name="steel"><Entry Desc="dark-red"><CutSetting type="Scan"><frequency Value="110000"/></CutSetting></Entry></Material></LightBurnLibrary>'''
 
@@ -96,7 +99,8 @@ def test_hidden_imported_fields_remain_preserved_by_server_patch():
 def test_link_path_is_not_exposed_in_any_palette_inline_editor():
     script = (ROOT / "serverless_web" / "vault.js").read_text(encoding="utf-8")
 
-    assert 'hidden=new Set(["LinkPath"])' in script
+    assert 'hiddenImportedSettingNames=new Set(["linkpath"' in script
+    assert "hiddenImportedSettingNames.has(key.toLowerCase())" in script
 
 
 def test_server_patch_writes_bidirectional_and_crosshatch_values():

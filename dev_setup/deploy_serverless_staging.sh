@@ -178,8 +178,13 @@ aws cloudformation deploy --region "$REGION" --stack-name "$WORKER_STACK" \
     "Cpu=${SERVERLESS_FARGATE_CPU:-${SERVERLESS_STAGING_FARGATE_CPU:-${FARGATE_CPU:-2048}}}" \
     "Memory=${SERVERLESS_FARGATE_MEMORY:-${SERVERLESS_STAGING_FARGATE_MEMORY:-${FARGATE_MEMORY:-4096}}}" \
     "WorkerProcesses=${SERVERLESS_WORKER_PROCESSES:-${SERVERLESS_STAGING_WORKER_PROCESSES:-${FARGATE_WORKER_PROCESSES:-2}}}" \
+    "PanelCpu=${SERVERLESS_PANEL_FARGATE_CPU:-${SERVERLESS_STAGING_PANEL_FARGATE_CPU:-4096}}" \
+    "PanelMemory=${SERVERLESS_PANEL_FARGATE_MEMORY:-${SERVERLESS_STAGING_PANEL_FARGATE_MEMORY:-8192}}" \
+    "PanelProcesses=${SERVERLESS_PANEL_PROCESSES:-${SERVERLESS_STAGING_PANEL_PROCESSES:-4}}" \
     "KrasnowProgress=${SERVERLESS_KRASNOW_PROGRESS:-${SERVERLESS_STAGING_KRASNOW_PROGRESS:-true}}" \
     "SourceBlackComponents=${SERVERLESS_SOURCE_BLACK_COMPONENTS:-${SERVERLESS_STAGING_SOURCE_BLACK_COMPONENTS:-true}}" \
+    "LightBurnOpenPaths=${SERVERLESS_LIGHTBURN_OPEN_PATHS:-${SERVERLESS_STAGING_LIGHTBURN_OPEN_PATHS:-true}}" \
+    "LightBurnMicroPathCleanup=${SERVERLESS_LIGHTBURN_MICRO_PATH_CLEANUP:-${SERVERLESS_STAGING_LIGHTBURN_MICRO_PATH_CLEANUP:-true}}" \
     "AssignPublicIp=${FARGATE_ASSIGN_PUBLIC_IP:-DISABLED}" \
   --no-fail-on-empty-changeset
 
@@ -190,12 +195,13 @@ aws cloudformation deploy --region "$REGION" --stack-name "$ORCHESTRATION_STACK"
     "StateMachineName=$STATE_MACHINE_NAME" \
     "ClusterName=$(output "$WORKER_STACK" ClusterName)" \
     "TaskDefinitionArn=$(output "$WORKER_STACK" TaskDefinitionArn)" \
+    "PanelTaskDefinitionArn=$(output "$WORKER_STACK" PanelTaskDefinitionArn)" \
     "SubnetIds=$SUBNET_IDS" \
     "WorkerSecurityGroupId=$(output "$WORKER_STACK" WorkerSecurityGroupId)" \
     "AssignPublicIp=${FARGATE_ASSIGN_PUBLIC_IP:-DISABLED}" \
     "TaskExecutionRoleArn=$(output "$WORKER_STACK" TaskExecutionRoleArn)" \
     "TaskRoleArn=$(output "$WORKER_STACK" TaskRoleArn)" \
-    "SqsQueueArn=$QUEUE_ARN" "SqsDlqArn=$DLQ_ARN" "SqsDlqUrl=$DLQ_URL" \
+    "SqsQueueArn=$QUEUE_ARN" "SqsQueueUrl=$QUEUE_URL" "SqsDlqArn=$DLQ_ARN" "SqsDlqUrl=$DLQ_URL" \
     "RuntimeTableName=$RUNTIME_TABLE" \
     "SpotWorkerAttempts=${SERVERLESS_SPOT_WORKER_ATTEMPTS:-${FARGATE_SPOT_WORKER_ATTEMPTS:-2}}" \
   --no-fail-on-empty-changeset
@@ -210,6 +216,9 @@ if [ "$RESUME_PIPE" = true ]; then
   fi
   RESUME_PIPE=false
 fi
+
+bash "$SCRIPT_DIR/prune_ecs_task_definitions.sh" \
+  "$WORKER_NAME" "${WORKER_NAME}-panel"
 
 cat <<EOF
 $ENVIRONMENT_LABEL worker data plane is ready.

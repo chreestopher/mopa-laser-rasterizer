@@ -20,7 +20,7 @@ os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-2")
 
 import geometry_styles
 import glyph_geometry
-from custom_shape import decode_grayscale_mask, mask_to_unit_geometry
+from custom_shape import decode_grayscale_mask, mask_to_unit_geometry, svg_to_unit_geometry
 import vector_processing
 from abstract_filters import halftone_newsprint, krasnow_grating
 from services import parse_geometry_style_parameters
@@ -29,6 +29,28 @@ from services import parse_geometry_style_parameters
 TARGET_COLORS = {
     "#FF0000": ["Red", 2, "Red"],
     "#000000": ["Black", 0, "Black"],
+}
+
+
+def _rasterizer_frontend_source():
+    return "\n".join(
+        (ROOT / "serverless_web" / path).read_text(encoding="utf-8")
+        for path in (
+            "index.html",
+            "rasterizer-v4.js",
+            "rasterizer/submission-v1.js",
+            "rasterizer/shape-assets-v1.js",
+            "rasterizer/flow-painter-v1.js",
+            "rasterizer/geometry-controls-v1.js",
+        )
+    )
+
+CUSTOM_SVG = {
+    "name": "diamond.svg",
+    "svg": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<path d="M50 4 L96 50 L50 96 L4 50 Z"/></svg>'
+    ),
 }
 
 
@@ -73,6 +95,58 @@ def test_mixed_global_glyphs_change_repeatably_with_seed():
     )["#FF0000"]
 
     assert first.wkb != second.wkb
+
+
+def test_halftone_is_a_composable_geometry_style_with_seeded_tone():
+    layers = {"#FF0000": box(0, 0, 8, 4)}
+    parameters = {
+        **halftone_newsprint.DEFAULTS,
+        "dot_size_source": "seeded_variation",
+        "seed": 17,
+        "minimum_dot_ratio": .2,
+        "maximum_dot_ratio": .8,
+        "non_black_dot_density": 1,
+        "grid_angle": 0,
+        "_canvas_bounds": (0, 0, 8, 4),
+        "_scale_factor": 1,
+        "_angle_image": Image.new("L", (8, 4), 96),
+    }
+    first = geometry_styles.apply(
+        layers, TARGET_COLORS, "halftone_newsprint", parameters, "wave"
+    )
+    second = geometry_styles.apply(
+        layers, TARGET_COLORS, "halftone_newsprint", parameters, "wave"
+    )
+
+    assert geometry_styles.uses_source_luminance("halftone_newsprint")
+    assert geometry_styles.module_for_style("halftone_newsprint") is halftone_newsprint
+    assert first["#FF0000"].wkb == second["#FF0000"].wkb
+    assert 0 < first["#FF0000"].area < layers["#FF0000"].area
+
+
+def test_routed_halftone_forces_black_only_off():
+    style, parameters = geometry_styles.normalize("by_swatch", {
+        "assignments": {"#FF0000": "halftone_newsprint"},
+        "halftone_newsprint": {"black_only": 1, "dot_size_source": "seeded_variation"},
+    }, "wave")
+
+    assert style == "by_swatch"
+    assert parameters["halftone_newsprint"]["black_only"] == 0
+    assert parameters["halftone_newsprint"]["dot_size_source"] == "seeded_variation"
+
+    parsed = parse_geometry_style_parameters({
+        "assignments": {"#FF0000": "halftone_newsprint"},
+        "halftone_newsprint": {
+            "dot_size_source": "seeded_variation",
+            "square_dots": 1,
+            "seed": 17,
+        },
+    })
+    assert parsed["halftone_newsprint"] == {
+        "dot_size_source": "seeded_variation",
+        "square_dots": 1,
+        "seed": 17,
+    }
 
 
 def test_positive_and_invert_fill_outputs_never_overlap_layers():
@@ -403,13 +477,19 @@ def test_krasnow_geometry_style_resolves_filter_overlaps_before_grating():
 def test_geometry_parameter_parser_accepts_only_supported_controls():
     assert parse_geometry_style_parameters({
         "glyph_shape": "mixed", "cell_size_mm": .6, "invert": False,
+        "tight_pack_geometry": True,
+        "random_rotation": True,
         "invert_fill": 1, "black_only": 0, "seed": 7,
     }) == {
         "glyph_shape": "mixed", "cell_size_mm": .6, "invert": 0,
+        "tight_pack_geometry": 1,
+        "random_rotation": 1,
         "invert_fill": 1, "black_only": 0, "seed": 7,
     }
     assert parse_geometry_style_parameters({
         "cell_shape": "hexagon", "preserve_black": False,
+        "tight_pack_geometry": "true",
+        "random_rotation": "false",
         "grating_render_mode": "fill",
         "fauxlogram_gradient_scope": "each_shape",
         "fauxlogram_gradient_direction": "center_to_edge",
@@ -419,6 +499,8 @@ def test_geometry_parameter_parser_accepts_only_supported_controls():
         "speed_spread": 1,
     }) == {
         "cell_shape": "hexagon", "preserve_black": 0,
+        "tight_pack_geometry": 1,
+        "random_rotation": 0,
         "grating_render_mode": "fill",
         "fauxlogram_gradient_scope": "each_shape",
         "fauxlogram_gradient_direction": "center_to_edge",
@@ -433,6 +515,96 @@ def test_geometry_parameter_parser_accepts_only_supported_controls():
         assert "invalid" in str(error)
     else:
         raise AssertionError("Expected an unknown geometry parameter to be rejected")
+
+
+def test_custom_svg_geometry_is_validated_and_preserved():
+    assert parse_geometry_style_parameters({
+        "glyph_shape": "custom",
+        "custom_glyph_svg": CUSTOM_SVG,
+        "custom_glyph_padding": .08,
+        "tight_pack_geometry": 0,
+    }) == {
+        "glyph_shape": "custom",
+        "custom_glyph_svg": CUSTOM_SVG,
+        "custom_glyph_padding": .08,
+        "tight_pack_geometry": 0,
+    }
+    assert parse_geometry_style_parameters({
+        "cell_shape": "custom",
+        "custom_cell_svg": CUSTOM_SVG,
+        "custom_cell_padding": .04,
+        "tight_pack_geometry": 1,
+    }) == {
+        "cell_shape": "custom",
+        "custom_cell_svg": CUSTOM_SVG,
+        "custom_cell_padding": .04,
+        "tight_pack_geometry": 1,
+    }
+
+    with pytest.raises(ValueError, match="Upload a custom cell SVG"):
+        parse_geometry_style_parameters({"cell_shape": "custom"})
+    with pytest.raises(ValueError, match="embedded or external|couldn't be used"):
+        parse_geometry_style_parameters({
+            "cell_shape": "custom",
+            "custom_cell_svg": {
+                "name": "unsafe.svg",
+                "svg": '<svg><script>alert(1)</script><path d="M0 0Z"/></svg>',
+            },
+        })
+
+
+def test_custom_svg_preserves_closed_shape_and_hole():
+    geometry = svg_to_unit_geometry({
+        "name": "ring.svg",
+        "svg": (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+            '<path d="M5 5 H95 V95 H5 Z M30 30 H70 V70 H30 Z"/></svg>'
+        ),
+    }, padding=0)
+
+    assert geometry.area == pytest.approx(1 - (40 / 90) ** 2, abs=1e-6)
+    assert not geometry.contains(geometry.centroid)
+    assert geometry.bounds == pytest.approx((-.5, -.5, .5, .5))
+
+
+def test_custom_svg_preserves_visual_top_and_bottom_orientation():
+    geometry = svg_to_unit_geometry({
+        "name": "upright-triangle.svg",
+        "svg": (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+            '<path d="M50 0 L100 100 L0 100 Z"/></svg>'
+        ),
+    }, padding=0)
+
+    # The triangle carries more area near its bottom, so its centroid must
+    # remain below the normalized center (positive Y in exported coordinates).
+    assert geometry.centroid.y > 0
+
+
+def test_custom_svg_renders_as_glyph_and_krasnow_cell():
+    layers = {"#FF0000": box(0, 0, 4, 4)}
+    glyph = glyph_geometry.remap_layers(
+        layers,
+        {"#FF0000": TARGET_COLORS["#FF0000"]},
+        glyph_parameters(
+            glyph_shape="custom",
+            custom_glyph_svg=CUSTOM_SVG,
+            cell_size_mm=1,
+            grid_angle=0,
+        ),
+    )
+    assert 0 < glyph["#FF0000"].area < layers["#FF0000"].area
+
+    cells = krasnow_grating._tessellated_cells(
+        (0, 0, 4, 4),
+        1,
+        "custom",
+        tight_pack=True,
+        custom_template=svg_to_unit_geometry(CUSTOM_SVG),
+    )
+    assert cells
+    canvas = box(0, 0, 4, 4)
+    assert all(cell.intersection(canvas).area > 0 for _, cell in cells)
 
 
 def test_fauxlogram_gradient_directions_cover_axes_and_radial_space():
@@ -511,7 +683,7 @@ def test_global_glyphs_include_every_krasnow_shape_without_removing_existing_sha
     }
     assert original_shapes <= glyph_geometry.GLYPH_SHAPES
     assert set(krasnow_grating.CELL_SHAPES) <= glyph_geometry.GLYPH_SHAPES
-    for shape in krasnow_grating.CELL_SHAPES:
+    for shape in set(krasnow_grating.CELL_SHAPES) - {"custom"}:
         assert parse_geometry_style_parameters({"glyph_shape": shape}) == {
             "glyph_shape": shape,
         }
@@ -524,27 +696,43 @@ def test_krasnow_icon_glyphs_use_their_tighter_staggered_row_spacing():
 
 
 def test_staging_ui_exposes_an_independent_compatible_geometry_section():
-    page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+    page = _rasterizer_frontend_source()
     assert 'id="geometryStyleSection"' in page
-    assert '<option value="vectors">Normal Vectors</option><option value="glyphs">Glyphs</option><option value="krasnow_grating">Krasnow Grating</option><option value="by_swatch">Choose by swatch</option>' in page
+    assert '<option value="vectors">Normal Vectors</option><option value="glyphs">Glyphs</option><option value="halftone_newsprint">Halftone Newsprint</option><option value="krasnow_grating">Krasnow Grating</option><option value="by_swatch">Choose by swatch</option>' in page
     assert "SPECIALIZED_GEOMETRY_PRESETS" in page
     assert "geometry_style:effectiveGeometryStyle()" in page
-    assert "geometry_style_parameters:JSON.stringify(geometryStyleParameters())" in page
+    assert "geometry_style_parameters: JSON.stringify(geometryStyleParameters)" in page
     assert "if(used.has('glyphs'))parameters.glyphs=" in page
+    assert "if(used.has('halftone_newsprint'))parameters.halftone_newsprint=" in page
     assert "if(used.has('krasnow_grating'))parameters.krasnow_grating=krasnowGeometryValues()" in page
     assert "['invert_fill',false]" in page
+    assert page.count("['random_rotation',false]") >= 2
     assert "syncGeometryToggleCompatibility" in page
     assert "Every output layer is made mutually exclusive before export." in page
-    assert "const KRASNOW_GEOMETRY={...PRESETS.abstract_krasnow_grating" in page
+    assert "const KRASNOW_GEOMETRY={description:" in page
+    assert "const HALFTONE_GEOMETRY={description:" in page
     assert "['grating_render_mode','line'" in page
     assert "LightBurn Fill (Experimental)" in page
     assert "fauxlogram_gradient_scope" in page
     assert "fauxlogram_gradient_direction" in page
     assert "Fauxlogram Gradient Start" in page
     assert "Fauxlogram Gradient End" in page
+    assert "['custom','Custom SVG']" in page
+    assert 'accept=".svg,image/svg+xml,image/png,image/jpeg,image/webp"' in page
+    assert 'data-custom-cell-file' in page
+    assert "values.custom_cell_svg=structuredClone(customCellSvg)" in page
+    assert "function shapePreviewBounds(canvas,padding,sourceWidth,sourceHeight)" in page
+    assert page.count("padding.addEventListener('input',sync)") == 2
+    assert "drawSvgPreview(preview,customGlyphSvg,Number(padding.value))" in page
+    assert "drawShapePreview(preview,customGlyphMask,Boolean(invert.checked),Number(padding.value))" in page
+    assert "drawSvgPreview(preview,customCellSvg,Number(padding.value))" in page
     assert 'id="geometryRoutingGrid"' in page
+    assert 'data-route-selection="all">Select all</button>' in page
+    assert 'data-route-selection="none">Deselect all</button>' in page
     assert 'data-route-bulk="glyphs"' in page
+    assert 'data-route-bulk="halftone_newsprint"' in page
     assert 'data-route-bulk="krasnow_grating"' in page
+    assert "grid.querySelectorAll('[data-route-selected]:not(:disabled)')" in page
     assert "posterize_colors" not in page
     assert "This requires a Fauxlographic Cut Setting" in page
     for value, label in (
@@ -555,6 +743,37 @@ def test_staging_ui_exposes_an_independent_compatible_geometry_section():
         ("puzzle_piece", "Puzzle Piece"),
     ):
         assert f"['{value}','{label}']" in page
+
+
+def test_serverless_job_api_accepts_geometry_layout_checkbox_values():
+    handler_path = ROOT / "serverless_api" / "handler.py"
+    tree = ast.parse(handler_path.read_text(encoding="utf-8"))
+    submit_job = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "submit_job"
+    )
+    toggle_assignment = next(
+        node for node in ast.walk(submit_job)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name)
+            and target.id == "toggle_geometry_parameters"
+            for target in node.targets
+        )
+    )
+
+    assert "tight_pack_geometry" in ast.literal_eval(toggle_assignment.value)
+    assert "random_rotation" in ast.literal_eval(toggle_assignment.value)
+
+
+def test_glyph_size_source_accepts_only_supported_modes():
+    for source in ("source_brightness", "seeded_variation"):
+        assert parse_geometry_style_parameters({"glyph_size_source": source}) == {
+            "glyph_size_source": source
+        }
+
+    with pytest.raises(ValueError, match="glyph_size_source"):
+        parse_geometry_style_parameters({"glyph_size_source": "palette_color"})
 
 
 def test_serverless_api_discards_retired_posterize_from_cached_submissions():
@@ -613,24 +832,35 @@ def test_fauxlogram_flow_does_not_affect_unpainted_cells():
 
 
 def test_staging_ui_exposes_fauxlogram_flow_painter():
-    page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+    page = _rasterizer_frontend_source()
     assert 'id="openFlowPainter"' in page
     assert 'id="flowCanvas"' in page
-    assert "values.fauxlogram_flow=structuredClone(fauxlogramFlow)" in page
+    assert "values.fauxlogram_flow=structuredClone(flow)" in page
     assert "Add painted region" in page
     assert "Add image-mask region" in page
     assert "function resizeFlowCanvas()" in page
     assert "availableWidth/flowBitmap.width,availableHeight/flowBitmap.height" in page
     assert "Math.min(1,960/flowBitmap.width,680/flowBitmap.height)" not in page
+    assert "normalizeShapeImage(file,96,'grayscale')" in page
+    assert "alpha:bytesToBase64(alphaValues)" in page
+    assert "function flowMaskPreviewPixels(" in page
+    assert "const coverage=alphaValues?alphaValues[pixel]:255" in page
+    assert "pixels[position]=value;pixels[position+1]=value;pixels[position+2]=value" in page
+    assert "Math.round(value*coverage/255)" not in page
 
 
-def _compact_mask(values):
+def _compact_mask(values, alpha=None):
     values = np.asarray(values, dtype=np.uint8)
-    return {
+    spec = {
         "width": values.shape[1],
         "height": values.shape[0],
         "data": base64.b64encode(values.tobytes()).decode("ascii"),
     }
+    if alpha is not None:
+        alpha = np.asarray(alpha, dtype=np.uint8)
+        assert alpha.shape == values.shape
+        spec["alpha"] = base64.b64encode(alpha.tobytes()).decode("ascii")
+    return spec
 
 
 def test_custom_glyph_mask_decodes_and_traces_a_normalized_shape():
@@ -756,6 +986,72 @@ def test_grayscale_flow_mask_supplies_gradient_and_direction_without_painting():
     assert lower[1] == pytest.approx(90)
 
 
+def test_transparent_grayscale_flow_mask_keeps_coverage_and_brightness_separate():
+    values = np.zeros((16, 16), dtype=np.uint8)
+    alpha = np.zeros((16, 16), dtype=np.uint8)
+    values[4:12, 4:8] = 64
+    values[4:12, 8:12] = 192
+    alpha[4:12, 4:12] = 255
+    settings = {
+        **krasnow_grating.DEFAULTS,
+        "fauxlogram_flow": {
+            "enabled": True,
+            "regions": [{
+                "name": "Transparent grayscale", "region_type": "image_mask",
+                "scope": "combined_region", "guide_type": "linear",
+                "orientation": "fixed", "start": [.1, .5], "end": [.9, .5],
+                "gradient_start": 0, "gradient_end": 255, "curve": 1,
+                "fixed_angle": 0, "angle_offset": 0, "reverse": False,
+                "mask": _compact_mask(values, alpha), "mask_mode": "grayscale",
+                "mask_threshold": 0,
+            }],
+            "strokes": [],
+        },
+    }
+    settings["_compiled_fauxlogram_flow"] = krasnow_grating._prepare_fauxlogram_flow(settings)
+
+    outside = krasnow_grating._painted_flow_controls(10, 50, (0, 0, 100, 100), settings)
+    dark = krasnow_grating._painted_flow_controls(35, 50, (0, 0, 100, 100), settings)
+    light = krasnow_grating._painted_flow_controls(65, 50, (0, 0, 100, 100), settings)
+    assert outside is None
+    assert dark is not None and light is not None
+    assert dark[0] == pytest.approx(64)
+    assert light[0] == pytest.approx(192)
+
+    settings["fauxlogram_flow"]["regions"][0]["mask_invert"] = True
+    settings["_compiled_fauxlogram_flow"] = krasnow_grating._prepare_fauxlogram_flow(settings)
+    assert krasnow_grating._painted_flow_controls(10, 50, (0, 0, 100, 100), settings) is None
+    inverted_dark = krasnow_grating._painted_flow_controls(35, 50, (0, 0, 100, 100), settings)
+    assert inverted_dark is not None
+    assert inverted_dark[0] == pytest.approx(191)
+
+
+def test_transparent_mask_can_still_be_used_as_a_silhouette():
+    values = np.full((16, 16), 32, dtype=np.uint8)
+    alpha = np.zeros((16, 16), dtype=np.uint8)
+    alpha[:, :8] = 255
+    settings = {
+        **krasnow_grating.DEFAULTS,
+        "fauxlogram_flow": {
+            "enabled": True,
+            "regions": [{
+                "name": "Silhouette", "region_type": "image_mask",
+                "scope": "combined_region", "guide_type": "linear",
+                "orientation": "parallel", "start": [.1, .5], "end": [.9, .5],
+                "gradient_start": 20, "gradient_end": 220, "curve": 1,
+                "fixed_angle": 0, "angle_offset": 0, "reverse": False,
+                "mask": _compact_mask(values, alpha), "mask_mode": "silhouette",
+                "mask_threshold": .5,
+            }],
+            "strokes": [],
+        },
+    }
+    settings["_compiled_fauxlogram_flow"] = krasnow_grating._prepare_fauxlogram_flow(settings)
+
+    assert krasnow_grating._painted_flow_controls(20, 50, (0, 0, 100, 100), settings) is not None
+    assert krasnow_grating._painted_flow_controls(80, 50, (0, 0, 100, 100), settings) is None
+
+
 def test_image_mask_region_flat_area_does_not_inherit_guide_direction():
     values = np.zeros((32, 32), dtype=np.uint8)
     values[4:28, 4:28] = 180
@@ -849,7 +1145,7 @@ def test_image_mask_uncovered_cells_use_another_region_then_main_gradient():
 
 
 def test_flow_painter_exposes_image_masks_as_separate_regions():
-    page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+    page = _rasterizer_frontend_source()
     assert "Add image-mask region" in page
     assert "newFlowRegion(flowActiveRegion,'image_mask')" in page
     assert "region.region_type==='image_mask'" in page
@@ -919,6 +1215,16 @@ def test_flow_painter_region_errors_identify_position_and_recovery():
         namespace["validate_fauxlogram_flow"](bad_point)
 
     valid_mask = {"width": 8, "height": 8, "data": base64.b64encode(bytes(64)).decode("ascii")}
+    valid_mask_with_alpha = {
+        **valid_mask,
+        "alpha": base64.b64encode(bytes([255]) * 64).decode("ascii"),
+    }
+    namespace["validate_compact_mask"](valid_mask_with_alpha, flow_region_number=2)
+    with pytest.raises(ValueError, match=r"region 2's image mask couldn't be used"):
+        namespace["validate_compact_mask"](
+            {**valid_mask, "alpha": base64.b64encode(bytes(63)).decode("ascii")},
+            flow_region_number=2,
+        )
     bad_mask_mode = {"regions": [{}, {"mask": valid_mask, "mask_mode": "unknown"}], "strokes": []}
     mode_message = r"region 2 has an invalid mask Interpretation.*choose Grayscale gradient map or Silhouette"
     with pytest.raises(ValueError, match=mode_message):
@@ -945,7 +1251,7 @@ def test_flow_painter_region_errors_identify_position_and_recovery():
 
 
 def test_invalid_swatch_geometry_identifies_the_swatch_and_valid_choices():
-    with pytest.raises(ValueError, match=r"routing for #FF0000 has an unsupported geometry.*Vectors, Glyphs, or Krasnow"):
+    with pytest.raises(ValueError, match=r"routing for #FF0000 has an unsupported geometry.*Vectors, Glyphs, Halftone Newsprint, or Krasnow"):
         parse_geometry_style_parameters({
             "assignments": {"#FF0000": "unknown"},
             "glyphs": {},
@@ -956,7 +1262,9 @@ def test_invalid_swatch_geometry_identifies_the_swatch_and_valid_choices():
 def test_geometry_parameter_parser_preserves_flow_region_mask():
     values = np.zeros((16, 16), dtype=np.uint8)
     values[:, :8] = 255
-    mask = _compact_mask(values)
+    alpha = np.zeros((16, 16), dtype=np.uint8)
+    alpha[2:14, 2:14] = 255
+    mask = _compact_mask(values, alpha)
     parsed = parse_geometry_style_parameters({
         "fauxlogram_flow": {
             "enabled": True,
@@ -1007,9 +1315,10 @@ def test_fauxlogram_flow_mask_offset_repositions_the_active_area():
 
 
 def test_staging_ui_exposes_custom_glyph_and_flow_mask_uploads():
-    page = (ROOT / "serverless_web" / "index.html").read_text(encoding="utf-8")
+    page = _rasterizer_frontend_source()
     assert "['custom','Custom Uploaded Glyph']" in page
     assert "data-custom-glyph-file" in page
+    assert "repeating-conic-gradient(#fff 0 25%,#000 0 50%)" in page
     assert 'id="flowMaskFile"' in page
     assert "flowHasContent()" in page
     assert "normalizeShapeImage" in page

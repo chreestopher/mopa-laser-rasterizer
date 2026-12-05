@@ -21,7 +21,8 @@ class ServerlessAdminConsoleTests(unittest.TestCase):
         for route in (
             "GET /admin/jobs", "GET /admin/jobs/{task_id}",
             "DELETE /admin/jobs/{task_id}", "POST /admin/jobs/{task_id}/cancel",
-            "GET /admin/users",
+            "GET /admin/users", "GET /admin/object-counts", "GET /admin/state-transitions",
+            "GET /admin/release-announcement", "POST /admin/release-announcement/announce",
         ):
             self.assertIn(f'RouteKey: "{route}"', self.infrastructure)
         self.assertGreaterEqual(self.infrastructure.count("AuthorizationType: JWT"), 5)
@@ -97,9 +98,9 @@ class ServerlessAdminConsoleTests(unittest.TestCase):
         self.assertIn("color:#20221e!important", self.styles)
 
     def test_operational_panels_stay_hidden_until_admin_authorization_succeeds(self):
-        self.assertEqual(self.page.count('class="admin-panel admin-protected'), 3)
-        self.assertEqual(self.page.count('aria-labelledby="admin-'), 3)
-        self.assertEqual(self.page.count('hidden>'), 3)
+        self.assertEqual(self.page.count('class="admin-panel admin-protected'), 6)
+        self.assertEqual(self.page.count('aria-labelledby="admin-'), 6)
+        self.assertEqual(self.page.count('hidden>'), 6)
         self.assertIn('document.querySelectorAll(".admin-protected")', self.client)
         self.assertIn("protectedPanels.forEach(panel=>panel.hidden=false)", self.client)
         self.assertIn('if(!token||(tokenExpiresSoon()&&!await refreshSession()))return', self.client)
@@ -116,6 +117,63 @@ class ServerlessAdminConsoleTests(unittest.TestCase):
         self.assertIn('"/admin.html": ["Private operational visibility"', shell)
         routes = shell[shell.index("const routes = ["):shell.index("const pageHeroes =")]
         self.assertNotIn("/admin.html", routes)
+
+    def test_transition_dashboard_reads_existing_account_metric_once_on_load(self):
+        self.assertIn('id="transitionCount"', self.page)
+        self.assertIn('api("/admin/state-transitions")', self.client)
+        self.assertEqual(self.client.count('api("/admin/state-transitions")'), 1)
+        self.assertNotIn("setInterval", self.client)
+        self.assertIn('MetricName="ConsumedCapacity"', self.handler)
+        self.assertIn('{"Name": "ServiceMetric", "Value": "StateTransition"}', self.handler)
+        self.assertIn("cloudwatch:GetMetricStatistics", self.infrastructure)
+        self.assertIn("It does not poll, store snapshots, or create a custom metric", self.page)
+
+    def test_persistent_object_dashboard_counts_each_durable_logical_type(self):
+        function = self.handler[
+            self.handler.index("def admin_object_counts(event):"):
+            self.handler.index("def cancel_admin_job(event, task_id):")
+        ]
+        for prefix in ("MATERIAL#", "DEPTHPALETTE#", "HOLORECIPE#", "HOLOCALIBRATION#", "COLORDISCOVERY#"):
+            self.assertIn(prefix, function)
+        for label in (
+            "Color Palettes", "Hatch Palettes", "Processing Palettes", "Depth Palettes",
+            "Fauxlographic Palettes", "Fauxlographic Calibration Sets",
+            "Color Discovery Grids",
+        ):
+            self.assertIn(label, self.handler)
+        self.assertIn('Attr("pk").begins_with("USER#")', function)
+        self.assertIn('api("/admin/object-counts")', self.client)
+        self.assertIn('id="adminObjectCounts"', self.page)
+        self.assertIn('id="adminObjectOwners"', self.page)
+        self.assertIn('"user_id": str(attributes.get("sub") or "")', self.handler)
+        self.assertIn('"user_count": len(users)', function)
+        self.assertIn('users.sort(key=lambda user: (-user["total"], user["user_id"]))', function)
+        self.assertIn("userEmailsById.get(user.user_id)", self.client)
+        self.assertIn("backing files and temporary job data are not included", self.page)
+        self.assertIn("dynamodb:Scan", self.infrastructure)
+
+    def test_release_announcement_is_a_guarded_one_time_admin_action(self):
+        self.assertLess(self.page.index('id="admin-release-title"'), self.page.index('id="admin-service-title"'))
+        self.assertIn('id="announceRelease"', self.page)
+        self.assertIn('api("/admin/release-announcement")', self.client)
+        self.assertIn('api("/admin/release-announcement/announce",{method:"POST"})', self.client)
+        self.assertIn("This sends real email and cannot be undone", self.client)
+        self.assertIn("if not RELEASE_ANNOUNCEMENT_LIVE_ENABLED:", self.handler)
+        self.assertIn('announcement["status"] != "approved"', self.handler)
+        self.assertIn('announcement.get("test_email_approved") is not True', self.handler)
+        self.assertIn('"This release announcement has already been sent."', self.handler)
+        self.assertIn('Key("pk").eq("SYSTEM#RELEASE_ANNOUNCEMENT")', self.handler)
+        self.assertIn("ses:ListContacts", self.infrastructure)
+        self.assertIn("ses:SendEmail", self.infrastructure)
+        self.assertIn('"ReleaseAnnouncementLiveEnabled=$RELEASE_ANNOUNCEMENT_LIVE_ENABLED"', self.deploy)
+        self.assertIn('RELEASE_ANNOUNCEMENT_LIVE_ENABLED="${SERVERLESS_RELEASE_ANNOUNCEMENT_LIVE_ENABLED:-false}"', self.deploy)
+
+    def test_release_content_and_sender_are_packaged_with_the_api(self):
+        for name in (
+            "dev_setup/release_announcement_email.py",
+            "docs/releases/current-announcement.json",
+        ):
+            self.assertIn(name, self.deploy)
 
 
 if __name__ == "__main__":

@@ -62,10 +62,10 @@ async function start() {
   document.querySelector("#depth_palette_data").textContent = JSON.stringify(
     window.serverlessDepthResources.palette || [],
   );
-await import("/depthmap_generator.js?v=11");
+await import("/depthmap_generator.js?v=21");
   if (window.serverlessDepthGuest) {
     fail("Guest access ready. Choose an image to create a depth map entirely in this browser.");
   }
 }
 
-start().catch(error => fail(`Depthmap staging initialization failed: ${error.message}`));
+start().catch(error => fail(`Depthmap initialization failed: ${error.message}`));

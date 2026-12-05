@@ -1,0 +1,27 @@
+{
+  "release_id": "v1-1-0",
+  "release_version": "v1.1.0",
+  "release_date": "2026-12-05",
+  "status": "draft",
+  "test_email_approved": false,
+  "subject": "New in MOPA Laser Rasterizer: build bigger, shape deeper, and control more",
+  "preheader": "LightBurn integration, Panel Tiling, Heat Reduction, 800-cell Material Tests, and new layered artwork tools.",
+  "heading": "Build bigger, shape deeper, and control more",
+  "intro": "This release adds Chrome/Edge integration with local LightBurn, expands familiar engraving workflows, and introduces new tools for layered and geometric artwork.",
+  "highlights": [
+    "Connect to local LightBurn with the Chrome/Edge browser extension beta (LightBurn 2.23 or later). Import Material Library settings into Color or Processing palettes, then load native .lbrn2 projects up to 250 MiB from Job History after confirming replacement. Imported settings are snapshots; the extension does not start the laser.",
+    "Panel Tiling splits large designs across repeatable blanks, with centered tile files, an assembly map, and a manifest.",
+    "Heat Reduction divides artwork into 2–10 numbered cooling projects with a shared alignment perimeter. Filled shapes stay intact, Krasnow strokes are interleaved, and the workflow also works per panel with Panel Tiling. Run complex engravings across up to 10 shorter sessions, keeping the blank in place and letting it cool before loading and running each successive project to help reduce warping.",
+    "Color Discovery exports native LightBurn Material Test presets with up to 800 cells. Saved grids retain their refinement history so you can revisit an experiment or branch from an earlier result.",
+    "Expanded geometry tools add Halftone Newsprint, custom Glyph and Krasnow cells, tighter packing, seeded rotation, per-swatch routing, and source-image detail in Parallax SVG exports.",
+    "Depthmaps export as editable LightBurn Grayscale or Galvo 3D Sliced projects. Processing Palettes organize material settings by operation, including Cut, Score, Photo, Fill, Shovel, Cleaning, and 3D-Slice.",
+    "Layered Relief turns depthmaps into aligned physical layers with previews, registration features, score guides, and optional surface engraving. Layered Mandala Lab builds multi-sheet radial artwork with custom motifs, openwork, and structural supports.",
+    "SpiralGraph Lab creates open-line or filled-ribbon drawings using virtual tracks, gears, and pencil reaches, including custom SVG or raster-image tracks and optional per-drawing palette routing.",
+    "Rerun completed or failed retained jobs from their original input snapshot or with the current saved palette. Each rerun creates a separate job for review; Job History thumbnails make results easier to find."
+  ],
+  "closing": "These tools create editable starting points rather than machine-certified jobs. Inspect every generated LightBurn project and test on suitable scrap before running valuable work.",
+  "cta_label": "Read the complete changelog",
+  "cta_url": "https://mopa-laser-rasterizer.com/changelog",
+  "product_url": "https://mopa-laser-rasterizer.com/",
+  "postal_address": "MOPA-LASER-RASTERIZER.com\nadmin@mopa-laser-rasterizer.com\n/r/MOPA_LASER_RASTERIZER"
+}

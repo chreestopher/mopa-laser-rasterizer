@@ -107,16 +107,17 @@ Resources:
                   - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${PipeRoleName}
                   - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${WorkflowRoleName}
                   - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ApiRoleName}
-              - Sid: UpdateStagingWorkflowInlinePolicy
+              - Sid: UpdateStagingInlinePolicies
                 Effect: Allow
                 Action:
                   - iam:GetRolePolicy
                   - iam:PutRolePolicy
-                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${WorkflowRoleName}
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${WorkflowRoleName}
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ApiRoleName}
               - Sid: UpdateStagingWorker
                 Effect: Allow
                 Action:
-                  - ecs:DeregisterTaskDefinition
                   - ecs:DescribeClusters
                   - ecs:DescribeTaskDefinition
                   - ecs:TagResource
@@ -124,9 +125,18 @@ Resources:
                 Resource:
                   - !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/mopa-rasterizer-serverless-staging
                   - !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/mopa-rasterizer-serverless-staging-worker:*
+                  - !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/mopa-rasterizer-serverless-staging-worker-panel:*
               - Sid: RegisterTaskDefinition
                 Effect: Allow
                 Action: ecs:RegisterTaskDefinition
+                Resource: "*"
+              - Sid: ListTaskDefinitions
+                Effect: Allow
+                Action: ecs:ListTaskDefinitions
+                Resource: "*"
+              - Sid: DeregisterTaskDefinition
+                Effect: Allow
+                Action: ecs:DeregisterTaskDefinition
                 Resource: "*"
               - Sid: UpdateWorkerLogs
                 Effect: Allow
@@ -136,6 +146,14 @@ Resources:
                   - logs:TagResource
                   - logs:UntagResource
                 Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/mopa-rasterizer-serverless-staging-worker:*
+              - Sid: UpdateWorkerLogsLogGroup
+                Effect: Allow
+                Action:
+                  - logs:ListTagsForResource
+                  - logs:PutRetentionPolicy
+                  - logs:TagResource
+                  - logs:UntagResource
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/mopa-rasterizer-serverless-staging-worker
               - Sid: UpdateStagingOrchestration
                 Effect: Allow
                 Action:
@@ -229,6 +247,7 @@ Resources:
                   - ecr:DescribeImages
                   - ecr:GetDownloadUrlForLayer
                   - ecr:InitiateLayerUpload
+                  - ecr:PutLifecyclePolicy
                   - ecr:PutImage
                   - ecr:UploadLayerPart
                 Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/mopa-laser-rasterizer-staging

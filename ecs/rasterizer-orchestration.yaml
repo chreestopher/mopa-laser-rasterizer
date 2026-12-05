@@ -12,6 +12,8 @@ Parameters:
     Type: String
   TaskDefinitionArn:
     Type: String
+  PanelTaskDefinitionArn:
+    Type: String
   SubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
   WorkerSecurityGroupId:
@@ -24,6 +26,8 @@ Parameters:
   TaskRoleArn:
     Type: String
   SqsQueueArn:
+    Type: String
+  SqsQueueUrl:
     Type: String
   SqsDlqArn:
     Type: String
@@ -54,7 +58,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: ecs:RunTask
-                Resource: !Ref TaskDefinitionArn
+                Resource: [!Ref TaskDefinitionArn, !Ref PanelTaskDefinitionArn]
               - Effect: Allow
                 Action: [ecs:DescribeTasks, ecs:StopTask]
                 Resource: "*"
@@ -66,7 +70,7 @@ Resources:
                 Resource: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForECSTaskRule
               - Effect: Allow
                 Action: sqs:SendMessage
-                Resource: !Ref SqsDlqArn
+                Resource: [!Ref SqsQueueArn, !Ref SqsDlqArn]
               - Effect: Allow
                 Action: dynamodb:UpdateItem
                 Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${RuntimeTableName}
@@ -87,35 +91,31 @@ Resources:
           ParseMessage:
             Type: Pass
             Parameters:
-              event.$: States.StringToJson($[0].body)
-              spot_attempt: 1
-            Next: DetectMessageShape
-          DetectMessageShape:
+              message.$: States.StringToJson($[0].body)
+            Next: SelectWorker
+          SelectWorker:
             Type: Choice
             Choices:
-              - Variable: $.event.task_id
-                IsPresent: true
-                Next: SetDirectTaskId
-            Default: SplitDispatchKey
-          SetDirectTaskId:
+              - And:
+                  - Variable: $.message.worker_type
+                    IsPresent: true
+                  - Variable: $.message.worker_type
+                    StringEquals: high_resolution_panel
+                Next: ConfigurePanelWorker
+            Default: ConfigureStandardWorker
+          ConfigureStandardWorker:
             Type: Pass
             Parameters:
-              message:
-                task_id.$: $.event.task_id
-              spot_attempt.$: $.spot_attempt
+              message.$: $.message
+              spot_attempt: 1
+              task_definition: !Ref TaskDefinitionArn
             Next: CheckServiceAvailability
-          SplitDispatchKey:
+          ConfigurePanelWorker:
             Type: Pass
             Parameters:
-              key_parts.$: States.StringSplit($.event.Records[0].s3.object.key, '/')
-              spot_attempt.$: $.spot_attempt
-            Next: SetTaskId
-          SetTaskId:
-            Type: Pass
-            Parameters:
-              message:
-                task_id.$: $.key_parts[1]
-              spot_attempt.$: $.spot_attempt
+              message.$: $.message
+              spot_attempt: 1
+              task_definition: !Ref PanelTaskDefinitionArn
             Next: CheckServiceAvailability
           CheckServiceAvailability:
             Type: Task
@@ -136,18 +136,24 @@ Resources:
                     IsPresent: true
                   - Variable: $.service_control.Item.status.S
                     StringEquals: paused
-                Next: WaitForServiceResume
+                Next: RequeuePausedJob
             Default: RunSpotWorker
-          WaitForServiceResume:
-            Type: Wait
-            Seconds: 300
-            Next: CheckServiceAvailability
+          RequeuePausedJob:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:sqs:sendMessage
+            Parameters:
+              QueueUrl: !Ref SqsQueueUrl
+              DelaySeconds: 300
+              MessageBody.$: States.JsonToString($.message)
+            Next: JobDeferred
+          JobDeferred:
+            Type: Succeed
           RunSpotWorker:
             Type: Task
             Resource: arn:aws:states:::ecs:runTask.sync
             Parameters:
               Cluster: !Ref ClusterName
-              TaskDefinition: !Ref TaskDefinitionArn
+              TaskDefinition.$: $.task_definition
               CapacityProviderStrategy:
                 - CapacityProvider: FARGATE_SPOT
                   Weight: 1
@@ -190,13 +196,14 @@ Resources:
             Parameters:
               message.$: $.message
               spot_attempt.$: States.MathAdd($.spot_attempt, 1)
+              task_definition.$: $.task_definition
             Next: RunSpotWorker
           RunOnDemandWorker:
             Type: Task
             Resource: arn:aws:states:::ecs:runTask.sync
             Parameters:
               Cluster: !Ref ClusterName
-              TaskDefinition: !Ref TaskDefinitionArn
+              TaskDefinition.$: $.task_definition
               CapacityProviderStrategy:
                 - CapacityProvider: FARGATE
                   Weight: 1

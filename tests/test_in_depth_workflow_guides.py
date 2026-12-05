@@ -20,6 +20,7 @@ def test_rasterizer_home_links_to_workflow_guides_before_inputs():
         for slug in (
             "fauxlogram-tutorial",
             "multi-geometry-rasterizer-guide",
+            "manual-krasnow-geometry-workflow",
         ):
             assert f'href="/docs/{slug}"' in guide_panel
         assert 'href="/docs/color-layers"' not in guide_panel
@@ -41,22 +42,37 @@ def test_in_depth_guides_build_and_cover_the_complete_workflows():
         index = (output / "index.html").read_text(encoding="utf-8")
         fauxlogram = (output / "fauxlogram-tutorial").read_text(encoding="utf-8")
         rasterizer = (output / "multi-geometry-rasterizer-guide").read_text(encoding="utf-8")
+        manual_krasnow = (output / "manual-krasnow-geometry-workflow").read_text(encoding="utf-8")
         release_story = (ROOT / "serverless_web" / "release-story.html").read_text(encoding="utf-8")
 
         assert 'href="/docs/fauxlogram-tutorial"' in index
         assert 'href="/docs/multi-geometry-rasterizer-guide"' in index
+        assert 'href="/docs/manual-krasnow-geometry-workflow"' in index
         assert "MOPA Madness: The Wizzard of Awes" in fauxlogram
+        assert "That legacy filter has been removed" in fauxlogram
+        assert "select Krasnow Grating under Geometry Style" in fauxlogram
+        assert "Nothing from the former baseline is lost" in fauxlogram
+        assert "route every eligible swatch to Krasnow" in fauxlogram
+        assert "The Geometry Style is also more capable than the retired filter" in fauxlogram
+        assert "custom closed-path SVG cells" in fauxlogram
+        assert "experimental LightBurn Fill output" in fauxlogram
         assert "Geometric Alchemy: The Wizzard of Awes" in rasterizer
+        assert "Reproducing Krasnow Grating Geometry by Hand" in manual_krasnow
+        assert "In-depth workflow guide" in manual_krasnow
+        assert "STAGE " in manual_krasnow
+        assert "docs-markdown-table" in manual_krasnow
+        assert "gradient_value = 165" in manual_krasnow
+        assert "The three decisions made for every cell" in manual_krasnow
         assert "wizardlogo.png" in (ROOT / "serverless_web" / "staging-shell.js").read_text(encoding="utf-8")
         assert "wizardlogo.png" in (ROOT / "templates" / "_machine_chrome.html").read_text(encoding="utf-8")
         assert (ROOT / "static" / "docs" / "wizardlogo.png").is_file()
         assert "In-depth workflow guide" in fauxlogram
         assert "STAGE " in fauxlogram
-        assert "First method: launch a Krasnow Color Grating test" in fauxlogram
+        assert "First method: launch a Krasnow Grating test" in fauxlogram
         assert "Go deeper: generate a Fauxlographic Etching Lab grid" in fauxlogram
         assert "smaller refinement grid" not in fauxlogram
         assert "cells with no apparent visual difference from others" in fauxlogram
-        assert "Advanced method: reveal Krasnow Grating Geometry Style" in fauxlogram
+        assert "Explore composable Krasnow Geometry" in fauxlogram
         assert "Entire Artwork radial" in fauxlogram
         assert "Each Shape radial" in fauxlogram
         assert "not a true wavefront hologram" in fauxlogram
@@ -76,6 +92,9 @@ def test_in_depth_guides_build_and_cover_the_complete_workflows():
         assert "no-thickness" not in rasterizer.lower()
         assert "Crop transparency" in rasterizer
         assert "Choose by swatch under Geometry Style" in rasterizer
+        assert "Configure the shared Halftone section" in rasterizer
+        assert "Random Rotation gives individual glyphs" in rasterizer
+        assert "Custom Uploaded Glyph accepts closed paths" in rasterizer
         assert "download whichever output files you want or need" in rasterizer
         assert "Download the SVG first" not in rasterizer
         assert "also appear inside it as knockout holes" in fauxlogram
@@ -102,7 +121,9 @@ def test_fauxlographic_lab_uses_new_public_url_and_keeps_classic_redirect():
     assert 'web/fauxlographic.html' in deploy
     assert 'web/holographic.html' in deploy
     assert 'url=/fauxlographic.html' in redirect_page
-    assert 'location.replace(\'/fauxlographic.html\'' in redirect_page
+    assert '<script src="/holographic-redirect-v1.js"></script>' in redirect_page
+    redirect_script = (ROOT / "serverless_web" / "holographic-redirect-v1.js").read_text(encoding="utf-8")
+    assert "location.replace('/fauxlographic.html' + location.search + location.hash)" in redirect_script
     assert '<link rel="canonical" href="/fauxlographic.html">' in lab_page
     assert '@routes.route("/fauxlographic-etching")' in routes
     assert '@routes.route("/holographic-etching")' in routes

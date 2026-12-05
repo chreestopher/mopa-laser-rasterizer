@@ -83,7 +83,11 @@ def test_github_production_workflow_uses_main_oidc_and_immutable_image():
     assert 'allowed-account-ids: "401716294893"' in workflow
     assert "SERVERLESS_PRODUCTION_RELEASE_COMMIT: ${{ github.sha }}" in workflow
     assert "@${DIGEST}" in workflow
-    assert "deploy_serverless_production_release.sh --apply" in workflow
+    assert "deploy_serverless_production.sh --apply" in workflow
+    assert "deploy_serverless_production_web.sh --apply" in workflow
+    assert "steps.deployment.outputs.worker == 'true'" in workflow
+    assert "steps.deployment.outputs.web == 'true'" in workflow
+    assert 'SERVERLESS_SKIP_FOUNDATION_DEPLOY: "true"' in workflow
     assert "deploy_serverless_cost_guard" not in workflow
     assert "AWS_ACCESS_KEY_ID" not in workflow
 
@@ -120,6 +124,16 @@ def test_production_role_bootstrap_discovers_existing_resource_ids():
     assert '"$ORCHESTRATION_STACK" WorkflowRole' in bootstrap
     assert "get-open-id-connect-provider" in bootstrap
     assert "CAPABILITY_NAMED_IAM" in bootstrap
+
+
+def test_notification_retirement_is_read_only_in_routine_production_deployment():
+    worker = read("dev_setup/deploy_serverless_production.sh")
+    template = read("ecs/github-actions-production-deployer.yaml")
+    check = 'remove-s3-fargate-dispatch.sh" --check'
+    assert check in worker
+    assert worker.index(check) < worker.index('make_color_discovery_grids_durable.py')
+    assert "s3:GetBucketNotification" in template
+    assert "s3:PutBucketNotification" not in template
 
 
 def test_production_foundation_isolates_queue_and_static_bucket_only():

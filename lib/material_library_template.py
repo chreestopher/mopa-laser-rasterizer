@@ -29,7 +29,7 @@ BLANK_PALETTE_ENTRIES = (
 
 
 def build_blank_palette_library(material_name):
-    """Return a valid, deliberately non-runnable 32-entry .clb document."""
+    """Return a valid, deliberately non-runnable 34-entry .clb document."""
     material_name = str(material_name or "").strip()
     if not material_name or len(material_name) > 160:
         raise ValueError("Material name must be between 1 and 160 characters.")

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="staging-shell-pending">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -11,11 +11,11 @@
 <meta property="og:image" content="https://www.mopa-laser-rasterizer.com/release-story-media/IMG_4580.jpeg">
 <meta name="twitter:card" content="summary_large_image">
 <title>I Need More Lasers — MOPA Laser Rasterizer</title>
-<script>document.documentElement.classList.add('staging-shell-pending');setTimeout(()=>document.documentElement.classList.remove('staging-shell-pending'),3000)</script>
 <link rel="stylesheet" href="/machine_chrome.css?v=3">
 <link rel="stylesheet" href="/staging-shell.css?v=1">
-<link rel="stylesheet" href="/staging-pages.css?v=1">
-<script src="/staging-shell.js?v=3" defer></script>
+<link rel="stylesheet" href="/staging-shell-v2.css">
+<link rel="stylesheet" href="/staging-pages.css?v=2">
+<script src="/staging-shell.js?v=4" defer></script>
 <style>
 :root{
   --bg:#090c0a;--panel:#0f1511;--panel2:#141c16;--panel3:#0b100d;
@@ -444,7 +444,12 @@ body.light-machine.release-story-page footer{color:#3f433d}
 <li><a href="https://www.mopa-laser-rasterizer.com/docs/blank-palette-library">Blank Palette Library</a></li>
 <li><a href="https://www.mopa-laser-rasterizer.com/docs/material-libraries">Material Libraries</a></li>
 <li><a href="https://www.mopa-laser-rasterizer.com/docs/hatch-palettes">Hatch Palettes</a></li>
-<li><a href="https://www.mopa-laser-rasterizer.com/docs/krasnow-grating-filter">Krasnow Grating</a></li>
+<li><a href="https://www.mopa-laser-rasterizer.com/docs/krasnow-grating-geometry">Krasnow Grating</a></li>
+<li><a href="https://mopa-laser-rasterizer.com/docs/color-discovery">Color Discovery</a></li>
+<li><a href="https://mopa-laser-rasterizer.com/docs/fauxlogram-tutorial">Fauxlogram walkthrough</a></li>
+<li><a href="https://mopa-laser-rasterizer.com/docs/depthmap-workflow">Depthmap workflow</a></li>
+<li><a href="https://mopa-laser-rasterizer.com/docs/material-vault">Swatch Palette Vault</a></li>
+<li><a href="https://mopa-laser-rasterizer.com/docs/community-set">Community Set</a></li>
 </ul>
 <hr>
 <h2 id="a-warning-before-you-turn-every-knob-to-maximum">A warning before you turn every knob to maximum</h2>
@@ -552,6 +557,33 @@ body.light-machine.release-story-page footer{color:#3f433d}
 <p>That tells us something.</p>
 <p>And now that Community Set and the calibration/palette tools exist, useful results can eventually become more than forum anecdotes. They can become starting points for other people's experiments.</p>
 <hr>
+<h2 id="more-experiments-less-starting-over">More experiments, less starting over</h2>
+<p>Color Discovery now exports native LightBurn Material Test presets with up to <strong>800 cells</strong>, instead of trying to squeeze every experiment into the 30 color layers of an ordinary project grid.</p>
+<p>Saved grids also remember their refinement ancestry. You can return to an earlier experiment and branch from there, rather than losing the route that got you to an interesting result.</p>
+<p>And Job History can rerun a retained completed or failed job using its original input snapshot, or using the current version of your saved palette. The rerun becomes a separate job, so you can compare what changed.</p>
+<p>That matters when the interesting result is three experiments back.</p>
+<hr>
+<h2 id="bigger-artwork-smaller-pieces">Bigger artwork, smaller pieces</h2>
+<p>Sometimes the next obstacle is simply the size of the blank.</p>
+<p><strong>Panel Tiling</strong> splits a large design across repeatable blanks and gives you centered tile files, an assembly map, and a manifest to put the result back together.</p>
+<p><strong>Heat Reduction</strong> splits artwork into 2–10 numbered cooling projects. Filled shapes stay intact, Krasnow strokes are interleaved, and the projects share a non-engraving T1 alignment perimeter in LightBurn. It also works on individual panels when you use Panel Tiling.</p>
+<p>It gives you a way to spread the work out. You still decide how to run the projects and how much cooling your material needs.</p>
+<hr>
+<h2 id="depth-can-become-actual-layers-too">Depth can become actual layers, too</h2>
+<p>The depthmap does not have to end as a preview or a diffraction pattern.</p>
+<p>It can become an editable LightBurn <strong>Grayscale</strong> or <strong>Galvo 3D Sliced</strong> project. <strong>Processing Palettes</strong> keep settings organized by what you intend to do: Cut, Score, Photo, Fill, Shovel, Cleaning, or 3D-Slice.</p>
+<p><strong>Layered Relief</strong> turns depth into aligned physical layers, with adjustable depth groups, individual-layer and full-stack previews, registration features, score guides, and optional surface engraving.</p>
+<p>Then there is <strong>Layered Mandala Lab</strong>, for coordinated radial artwork across multiple sheets, with custom motifs, openwork, and structural supports.</p>
+<p>And <strong>SpiralGraph Lab</strong>, for drawings built from virtual tracks, gears, and pencil reaches. It makes open lines or filled ribbons, accepts custom SVG or raster-image tracks, and lets individual drawings use different palette settings.</p>
+<p>At this point, calling the whole thing a rasterizer is becoming a bit of a technicality.</p>
+<hr>
+<h2 id="less-shuffling-files-between-rasterizer-and-lightburn">Less shuffling files between Rasterizer and LightBurn</h2>
+<p>The new <strong>Chrome/Edge browser extension beta</strong> connects Rasterizer to LightBurn on the same computer. It requires <strong>LightBurn 2.23 or later</strong>.</p>
+<p>You can import selected Material Library settings into a new Color palette, add swatches to an existing palette, or assign settings to Processing palette roles. Preview the assignments before saving. Imports are snapshots, not live synchronization.</p>
+<p>Job History can load native <code>.lbrn2</code> projects up to <strong>250 MiB</strong> into LightBurn after you review the current project and explicitly confirm replacement. <strong>The extension does not start the laser.</strong> If completion is unknown, inspect LightBurn before retrying.</p>
+<p>Installation currently uses Developer mode and Load unpacked, with manual updates. In LightBurn, open <strong>Edit &gt; Settings &gt; Extensions</strong> and enable <strong>Allow API Access from Network</strong> before pairing. Each website provides its own extension download; the controls appear when the integration is enabled.</p>
+<p>The <a href="https://mopa-laser-rasterizer.com/lightburn-extension.html">download and installation guide</a> covers setup, pairing, and recovery.</p>
+<hr>
 <h2 id="for-my-fellow-it-nerds-how-i-tried-to-make-this-scale-for-pennies">For my fellow IT nerds: how I tried to make this scale for pennies</h2>
 <p>There is another rabbit hole behind Rasterizer that has absolutely nothing to do with lasers.</p>
 <p>Rasterizer originally ran on <strong>Kubernetes inside WSL on the Intel NUC sitting in my house</strong>, which I use considerably more like a headless server than an actual PC.</p>
@@ -638,7 +670,10 @@ body.light-machine.release-story-page footer{color:#3f433d}
 <p>I suppose I will accept my new responsibility as caretaker of the magic laser.</p>
 <p>Either way:</p>
 <p><strong>I need your lasers.</strong></p>
-<p><strong>&mdash; The Wizzard of Awes</strong></p></main>
+<p><strong>&mdash; The Wizzard of Awes</strong></p>
+<p><a href="https://mopa-laser-rasterizer.com/">MOPA-LASER-RASTERIZER.com</a><br>
+<a href="mailto:admin@mopa-laser-rasterizer.com">admin@mopa-laser-rasterizer.com</a><br>
+<a href="https://www.reddit.com/r/MOPA_LASER_RASTERIZER/">/r/MOPA_LASER_RASTERIZER</a></p></main>
 </div>
 
 <section class="closing">
@@ -656,58 +691,13 @@ body.light-machine.release-story-page footer{color:#3f433d}
       <a href="/depthmap.html">Depthmap Lab</a>
       <a href="/community-set">Community Set</a>
       <a href="/docs">Read the documentation</a>
+      <a href="/lightburn-extension.html">Install the LightBurn extension beta</a>
+      <a href="/changelog">Read the complete changelog</a>
     </div>
   </div>
 </section>
 
 <footer>Experimental output must be inspected before engraving · Follow your machine, material, extraction, fire-safety and supervision requirements</footer>
-<script>
-(function(){
-  const bar=document.getElementById('progress');
-  const update=()=>{const h=document.documentElement.scrollHeight-innerHeight;bar.style.width=(h?scrollY/h*100:0)+'%';};
-  addEventListener('scroll',update,{passive:true});update();
-  const toc=document.querySelector('.toc');
-  const headings=[...document.querySelectorAll('.article h2[id]')];
-  headings.forEach((heading,index)=>{
-    const link=document.createElement('a');
-    link.href=`#${heading.id}`;
-    link.dataset.target=heading.id;
-    link.innerHTML=`<span class="toc-index">${String(index+1).padStart(2,'0')}</span><span>${heading.textContent}</span>`;
-    toc.append(link);
-  });
-  const links=[...toc.querySelectorAll('a')];
-  const obs=new IntersectionObserver(entries=>{
-    const hit=entries.filter(e=>e.isIntersecting).sort((a,b)=>b.intersectionRatio-a.intersectionRatio)[0];
-    if(!hit)return;
-    links.forEach(a=>a.classList.toggle('active',a.dataset.target===hit.target.id));
-  },{rootMargin:'-18% 0px -68% 0px',threshold:[0,.1,.25,.5]});
-  links.forEach(a=>{const el=document.getElementById(a.dataset.target);if(el)obs.observe(el);});
-  document.querySelectorAll('video').forEach(video=>{
-    video.addEventListener('error',()=>{
-      const frame=video.closest('[data-media]');
-      const source=video.querySelector('source')?.src;
-      if(!frame||!source||frame.querySelector('.video-fallback'))return;
-      const fallback=document.createElement('p');
-      fallback.className='video-fallback';
-      fallback.innerHTML=`This browser could not play the embedded clip. <a href="${source}">Open or download the original video.</a>`;
-      frame.append(fallback);
-    });
-  });
-  document.querySelectorAll('.article .media-block').forEach(frame=>{
-    const button=document.createElement('button');
-    button.type='button';
-    button.className='media-expand';
-    button.textContent='Expand media';
-    button.setAttribute('aria-expanded','false');
-    button.addEventListener('click',()=>{
-      const expanded=frame.classList.toggle('is-expanded');
-      button.textContent=expanded?'Reduce media':'Expand media';
-      button.setAttribute('aria-expanded',String(expanded));
-      if(expanded)frame.scrollIntoView({behavior:'smooth',block:'nearest'});
-    });
-    frame.append(button);
-  });
-})();
-</script>
+<script src="/release-story-v1.js"></script>
 </body>
 </html>

@@ -8,6 +8,7 @@ from urllib.parse import urljoin
 
 
 source = Path(sys.argv[1]).read_text(encoding="utf-8")
+source = source.replace('<html lang="en">', '<html lang="en" class="staging-shell-pending">', 1)
 canonical = urljoin(sys.argv[3].rstrip("/") + "/", "depthmap.html") if len(sys.argv) > 3 else "/depthmap.html"
 source = source.replace('{% from "_machine_chrome.html" import machine_chrome %}\n', "", 1)
 source = source.replace('<link rel="canonical" href="{{ canonical }}">',
@@ -15,10 +16,10 @@ source = source.replace('<link rel="canonical" href="{{ canonical }}">',
 source = source.replace('  <link rel="stylesheet" href="/static/machine_chrome.css?v=3">\n', "")
 source = source.replace(
     "</head>",
-    "  <script>document.documentElement.classList.add('staging-shell-pending');setTimeout(()=>document.documentElement.classList.remove('staging-shell-pending'),3000)</script>\n"
     '  <link rel="stylesheet" href="/machine_chrome.css?v=3">\n'
     '  <link rel="stylesheet" href="/staging-shell.css?v=1">\n'
-    '  <script src="/staging-shell.js?v=3" defer></script>\n'
+    '  <link rel="stylesheet" href="/staging-shell-v2.css">\n'
+    '  <script src="/staging-shell.js?v=4" defer></script>\n'
     "</head>",
     1,
 )
@@ -41,8 +42,12 @@ source = source.replace("/material-libraries", "/")
 source = source.replace("/docs/depthmap-generator", "/")
 source = source.replace("/login", "/")
 source = source.replace("{{ depth_palette|tojson }}", "[]")
-source = source.replace(
-    '<script type="module" src="/static/depthmap_generator.js?v=9"></script>',
-    '<script type="module" src="/depthmap_bootstrap.js?v=3"></script>',
+source, bootstrap_replacements = re.subn(
+    r'<script type="module" src="/static/depthmap_generator\.js\?v=\d+"></script>',
+    '<script type="module" src="/depthmap_bootstrap.js?v=5"></script>',
+    source,
+    count=1,
 )
+if bootstrap_replacements != 1:
+    raise RuntimeError("Could not replace the Depthmap Lab module with the serverless bootstrap")
 Path(sys.argv[2]).write_text(source, encoding="utf-8")

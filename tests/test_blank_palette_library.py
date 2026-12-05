@@ -30,7 +30,7 @@ class BlankPaletteLibraryTests(unittest.TestCase):
         self.assertIn('Warning", "PLACEHOLDERS_ONLY_DO_NOT_RUN', script)
         self.assertIn("new Blob([buildBlankPaletteXml(materialName)]", script)
         self.assertNotIn("fetch(", script)
-        self.assertIn('src="/blank-palette.js?v=1"', builder)
+        self.assertIn('src="/blank-palette.js?v=3"', builder)
         self.assertIn('serverless_web/blank-palette.js', deploy)
 
     def test_template_contains_one_safe_placeholder_per_default_swatch(self):
